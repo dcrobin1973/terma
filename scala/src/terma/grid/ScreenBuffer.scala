@@ -463,19 +463,8 @@ final class ScreenBuffer(
         clampInt(newCursorAbs.col, 0, targetCols - 1)
       )
       val newTotal = scrollbackRing.size + targetRows
-      val nextSel = selection.flatMap(_ =>
-        val s = res.remappedPoints(2)
-        val e = res.remappedPoints(3)
-        val sr = s.row - dropped
-        val er = e.row - dropped
-        if sr < 0 && er < 0 then None
-        else
-          Some(
-            SelectionSpan(
-              GridPoint(clampInt(sr, 0, newTotal - 1), clampInt(s.col, 0, targetCols - 1)),
-              GridPoint(clampInt(er, 0, newTotal - 1), clampInt(e.col, 0, targetCols - 1))
-            )
-          )
+      val nextSel = selection.flatMap(span =>
+        remapSelection(res.remappedPoints(2), res.remappedPoints(3), dropped, newTotal, targetCols)
       )
       ResizeResult(nextCursor, nextSel)
     else
@@ -543,16 +532,7 @@ final class ScreenBuffer(
 
       val newTotal = scrollbackRing.size + targetRows
       val nextSel = selection.flatMap(span =>
-        val sr = span.start.row - dropped
-        val er = span.end.row - dropped
-        if sr < 0 && er < 0 then None
-        else
-          Some(
-            SelectionSpan(
-              GridPoint(clampInt(sr, 0, newTotal - 1), clampInt(span.start.col, 0, targetCols - 1)),
-              GridPoint(clampInt(er, 0, newTotal - 1), clampInt(span.end.col, 0, targetCols - 1))
-            )
-          )
+        remapSelection(span.start, span.end, dropped, newTotal, targetCols)
       )
       ResizeResult(CursorPos(nextCursorRow, clampInt(oldCursorCol, 0, targetCols - 1)), nextSel)
 
@@ -575,6 +555,25 @@ final class ScreenBuffer(
       row.setCell(col + 1, 0, TermColor.Default, TermColor.Default, 0)
     else if (f & TailBit) != 0 && col - 1 >= 0 && (row.flags(col - 1) & LeadBit) != 0 then
       row.setCell(col - 1, 0, TermColor.Default, TermColor.Default, 0)
+
+  private def remapSelection(
+      start: GridPoint,
+      end: GridPoint,
+      dropped: Int,
+      newTotal: Int,
+      targetCols: Int
+  ): Option[SelectionSpan] =
+    val sr = start.row - dropped
+    val er = end.row - dropped
+    if sr < 0 && er < 0 then None
+    else
+      val nextStart =
+        if sr < 0 then GridPoint(0, 0)
+        else GridPoint(clampInt(sr, 0, newTotal - 1), clampInt(start.col, 0, targetCols - 1))
+      val nextEnd =
+        if er < 0 then GridPoint(0, 0)
+        else GridPoint(clampInt(er, 0, newTotal - 1), clampInt(end.col, 0, targetCols - 1))
+      Some(SelectionSpan(nextStart, nextEnd))
 
   private inline def clampInt(v: Int, lo: Int, hi: Int): Int =
     if v < lo then lo

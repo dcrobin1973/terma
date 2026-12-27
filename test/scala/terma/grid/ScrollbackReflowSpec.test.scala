@@ -394,3 +394,130 @@ class ScrollbackReflowSpec extends munit.FunSuite:
     assertEquals(screen.viewportOffset, 2)
     assertEquals(rowText(screen.rowAtLogical(screen.historySize - screen.viewportOffset)), "hdr")
     assertEquals(grown.cursor, CursorPos(3, 0))
+
+  test("9. wide-char overwrite cleanup clears orphaned partner on lead, tail, wide overlap, and cp=0"):
+    val cjkA = 0x4E2D // 中
+    val cjkB = 0x65E5 // 日
+    val screen = new ScreenBuffer(initialCols = 6, initialRows = 1, scrollbackLimit = 2)
+
+    // Overwrite WIDE_LEAD with narrow char clears WIDE_TAIL
+    screen.writeCell(0, 1, cjkA, TermColor.Default, TermColor.Default, 0)
+    screen.writeCell(0, 1, 'x'.toInt, TermColor.Default, TermColor.Default, 0)
+    assertEquals(screen.activeRow(0).codepoints(1), 'x'.toInt)
+    assertEquals(screen.activeRow(0).flags(1), 0)
+    assertEquals(screen.activeRow(0).codepoints(2), 0)
+    assertEquals(screen.activeRow(0).flags(2), 0)
+    assertWidePairInvariants(Seq(screen.activeRow(0)))
+
+    // Overwrite WIDE_TAIL with narrow char clears WIDE_LEAD
+    screen.writeCell(0, 1, cjkA, TermColor.Default, TermColor.Default, 0)
+    screen.writeCell(0, 2, 'y'.toInt, TermColor.Default, TermColor.Default, 0)
+    assertEquals(screen.activeRow(0).codepoints(1), 0)
+    assertEquals(screen.activeRow(0).flags(1), 0)
+    assertEquals(screen.activeRow(0).codepoints(2), 'y'.toInt)
+    assertEquals(screen.activeRow(0).flags(2), 0)
+    assertWidePairInvariants(Seq(screen.activeRow(0)))
+
+    // Overwrite old wide pair partially with a shifted wide char clears old tail at col 3
+    screen.writeCell(0, 2, cjkA, TermColor.Default, TermColor.Default, 0)
+    screen.writeCell(0, 1, cjkB, TermColor.Default, TermColor.Default, 0)
+    assertEquals(screen.activeRow(0).codepoints(1), cjkB)
+    assert((screen.activeRow(0).flags(1) & TermaAbi.FlagWideLead.toInt) != 0)
+    assert((screen.activeRow(0).flags(2) & TermaAbi.FlagWideTail.toInt) != 0)
+    assertEquals(screen.activeRow(0).codepoints(3), 0)
+    assertEquals(screen.activeRow(0).flags(3), 0)
+    assertWidePairInvariants(Seq(screen.activeRow(0)))
+
+    // Overwrite WIDE_TAIL with cp = 0 clears WIDE_LEAD
+    screen.writeCell(0, 2, 0, TermColor.Default, TermColor.Default, 0)
+    assertEquals(screen.activeRow(0).codepoints(1), 0)
+    assertEquals(screen.activeRow(0).flags(1), 0)
+    assertEquals(screen.activeRow(0).codepoints(2), 0)
+    assertEquals(screen.activeRow(0).flags(2), 0)
+
+    // Overwrite WIDE_LEAD with cp = 0 clears WIDE_TAIL
+    screen.writeCell(0, 1, cjkA, TermColor.Default, TermColor.Default, 0)
+    screen.writeCell(0, 1, 0, TermColor.Default, TermColor.Default, 0)
+    assertEquals(screen.activeRow(0).codepoints(1), 0)
+    assertEquals(screen.activeRow(0).flags(1), 0)
+    assertEquals(screen.activeRow(0).codepoints(2), 0)
+    assertEquals(screen.activeRow(0).flags(2), 0)
+    assertWidePairInvariants(Seq(screen.activeRow(0)))
+
+  test("10. selection eviction past scrollbackLimit handles full and partial eviction on vertical and horizontal resize"):
+    // Pure vertical resize: scrollbackLimit = 2, 4 active rows, shrink to 1 pushes 3 -> drops 1
+    val vertFull = new ScreenBuffer(initialCols = 6, initialRows = 4, scrollbackLimit = 2)
+    for r <- 0 until 4 do writeString(vertFull, r, s"line$r")
+    val evictedFull = vertFull.resize(6, 1, CursorPos(3, 0), Some(SelectionSpan(GridPoint(0, 2), GridPoint(0, 5))))
+    assertEquals(evictedFull.selection, None)
+
+    val vertFwd = new ScreenBuffer(initialCols = 6, initialRows = 4, scrollbackLimit = 2)
+    for r <- 0 until 4 do writeString(vertFwd, r, s"line$r")
+    val resVertFwd = vertFwd.resize(6, 1, CursorPos(3, 0), Some(SelectionSpan(GridPoint(0, 4), GridPoint(2, 3))))
+    // dropped = 1: start (0,4) evicted -> (0,0); end (2,3) -> (1,3)
+    assertEquals(resVertFwd.selection, Some(SelectionSpan(GridPoint(0, 0), GridPoint(1, 3))))
+
+    val vertRev = new ScreenBuffer(initialCols = 6, initialRows = 4, scrollbackLimit = 2)
+    for r <- 0 until 4 do writeString(vertRev, r, s"line$r")
+    val resVertRev = vertRev.resize(6, 1, CursorPos(3, 0), Some(SelectionSpan(GridPoint(2, 3), GridPoint(0, 4))))
+    // Reverse drag: start (2,3) -> (1,3); end (0,4) evicted -> (0,0)
+    assertEquals(resVertRev.selection, Some(SelectionSpan(GridPoint(1, 3), GridPoint(0, 0))))
+
+    // Horizontal reflow resize: scrollbackLimit = 2, 2 rows of 10 chars -> 4 rows of 5 chars (screen=1, hist cap=2 -> dropped=1)
+    def mkReflowScreen(): ScreenBuffer =
+      val s = new ScreenBuffer(initialCols = 10, initialRows = 2, scrollbackLimit = 2)
+      writeString(s, 0, "abcdefghij")
+      writeString(s, 1, "0123456789")
+      s
+
+    val hFull = mkReflowScreen()
+    val resHFull = hFull.resize(5, 1, CursorPos(1, 9), Some(SelectionSpan(GridPoint(0, 1), GridPoint(0, 4))))
+    assertEquals(resHFull.selection, None)
+
+    val hFwd = mkReflowScreen()
+    val resHFwd = hFwd.resize(5, 1, CursorPos(1, 9), Some(SelectionSpan(GridPoint(0, 3), GridPoint(1, 7))))
+    // 'd' (0,3) dropped -> (0,0); '7' (1,7) -> reflow row 3 col 2 - dropped 1 = (2,2)
+    assertEquals(resHFwd.selection, Some(SelectionSpan(GridPoint(0, 0), GridPoint(2, 2))))
+    assertEquals(hFwd.rowAtLogical(2).codepoints(2), '7'.toInt)
+
+    val hRev = mkReflowScreen()
+    val resHRev = hRev.resize(5, 1, CursorPos(1, 9), Some(SelectionSpan(GridPoint(1, 7), GridPoint(0, 3))))
+    assertEquals(resHRev.selection, Some(SelectionSpan(GridPoint(2, 2), GridPoint(0, 0))))
+
+  test("11. ScrollbackRing.reflowTo overflowing maxLines resets evicted trackedPoints to GridPoint(0, 0)"):
+    val ring = new ScrollbackRing(maxLines = 3, initialCols = 10)
+    val lines = List("abcdefghij", "0123456789")
+    for line <- lines do
+      val r = ring.pushRow()
+      for c <- line.indices do r.setCell(c, line.charAt(c).toInt, TermColor.Default, TermColor.Default, 0)
+
+    val tracked = Array(GridPoint(0, 3), GridPoint(1, 7)) // 'd' (evicted), '7' (kept)
+    ring.reflowTo(5, tracked)
+    assertEquals(ring.size, 3)
+    assertEquals((0 until ring.size).map(i => rowText(ring.getRow(i))).toList, List("fghij", "01234", "56789"))
+    assertEquals(tracked(0), GridPoint(0, 0))
+    assertEquals(tracked(1), GridPoint(2, 2))
+    assertEquals(ring.getRow(tracked(1).row).codepoints(tracked(1).col), '7'.toInt)
+
+  test("12. Reflow preserves cursor on trailing default spaces across grow and shrink"):
+    val row = new GridRow(5)
+    val text = "hi   "
+    for c <- text.indices do row.setCell(c, text.charAt(c).toInt, TermColor.Default, TermColor.Default, 0)
+
+    // Grow 5 -> 10: trailing default spaces trimmed, cursor at col 4 preserved via trailing offset
+    val grown = Reflow.reflow(Array(row), 10, Array(GridPoint(0, 4)))
+    assertEquals(grown.rows.length, 1)
+    assertEquals(rowText(grown.rows(0)), "hi")
+    assertEquals(grown.remappedPoints(0), GridPoint(0, 4))
+
+    // Shrink 5 -> 3: no spurious wrapped blank row; cursor clamps cleanly to col 2 (right after "hi")
+    val shrunk3 = Reflow.reflow(Array(row), 3, Array(GridPoint(0, 4)))
+    assertEquals(shrunk3.rows.length, 1)
+    assertEquals(rowText(shrunk3.rows(0)), "hi")
+    assert(!shrunk3.rows(0).wrapped)
+    assertEquals(shrunk3.remappedPoints(0), GridPoint(0, 2))
+
+    // Shrink 5 -> 1: "h"(w), "i"; cursor clamps cleanly to (1, 0)
+    val shrunk1 = Reflow.reflow(Array(row), 1, Array(GridPoint(0, 4)))
+    assertEquals(shrunk1.rows.map(r => (rowText(r), r.wrapped)).toList, List(("h", true), ("i", false)))
+    assertEquals(shrunk1.remappedPoints(0), GridPoint(1, 0))

@@ -99,10 +99,13 @@ final class ScrollbackRing(val maxLines: Int, initialCols: Int):
     var i = 0
     while i < ptCount do
       val p = res.remappedPoints(i)
-      val r = math.max(0, p.row - dropped)
-      val maxR = math.max(0, count - 1)
-      val clampedR = if r > maxR then maxR else r
-      trackedPoints(i) = GridPoint(clampedR, p.col)
+      val r = p.row - dropped
+      if r < 0 then
+        trackedPoints(i) = GridPoint(0, 0)
+      else
+        val maxR = math.max(0, count - 1)
+        val clampedR = if r > maxR then maxR else r
+        trackedPoints(i) = GridPoint(clampedR, p.col)
       i += 1
 
   private[grid] def snapshotRows(): Array[GridRow] =
