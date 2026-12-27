@@ -1,5 +1,6 @@
 const std = @import("std");
 pub const abi = @import("abi.zig");
+pub const pty = @import("pty.zig");
 
 export fn terma_abi_version() callconv(.c) i32 {
     return abi.TERMA_ABI_VERSION;
@@ -31,37 +32,28 @@ export fn terma_pty_spawn(
     cols: u16,
     rows: u16,
 ) callconv(.c) i32 {
-    _ = shell;
-    _ = cols;
-    _ = rows;
-    return -1;
+    return pty.spawnActive(shell, cols, rows);
 }
 
 export fn terma_pty_read(buf: ?[*]u8, cap: usize) callconv(.c) isize {
-    _ = buf;
-    _ = cap;
-    return -1;
+    return pty.readActive(buf, cap);
 }
 
 export fn terma_pty_write(buf: ?[*]const u8, len: usize) callconv(.c) isize {
-    _ = buf;
-    _ = len;
-    return -1;
+    return pty.writeActive(buf, len);
 }
 
 export fn terma_pty_resize(cols: u16, rows: u16, px_w: u16, px_h: u16) callconv(.c) i32 {
-    _ = cols;
-    _ = rows;
-    _ = px_w;
-    _ = px_h;
-    return -1;
+    return pty.resizeActive(cols, rows, px_w, px_h);
 }
 
 export fn terma_pty_is_alive() callconv(.c) u8 {
-    return 0;
+    return pty.isAliveActive();
 }
 
-export fn terma_pty_close() callconv(.c) void {}
+export fn terma_pty_close() callconv(.c) void {
+    pty.closeActive();
+}
 
 export fn terma_wait_events(
     timeout_ms: i32,
@@ -145,7 +137,62 @@ test "terma_abi_version and terma_cell_sizeof" {
     try std.testing.expectEqual(@as(i32, 16), terma_cell_sizeof());
 }
 
+test "terma_pty C ABI lifecycle and masterFd helper" {
+    try std.testing.expectEqual(@as(u8, 0), terma_pty_is_alive());
+    try std.testing.expect(pty.masterFd() == null);
+    try std.testing.expectEqual(@as(i32, 0), terma_pty_spawn("/bin/sh", 80, 24));
+    defer terma_pty_close();
+
+    try std.testing.expectEqual(@as(u8, 1), terma_pty_is_alive());
+    const fd = pty.masterFd() orelse return error.MissingMasterFd;
+    try std.testing.expectEqual(@as(i32, 0), terma_pty_resize(95, 31, 760, 496));
+
+    const cmd = "printf TERMA_ABI_OK; stty size; exit\n";
+    try std.testing.expectEqual(@as(isize, cmd.len), terma_pty_write(cmd.ptr, cmd.len));
+
+    var buf: [4096]u8 = undefined;
+    var total: usize = 0;
+    var fds = [_]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR,
+        .revents = 0,
+    }};
+    var eof_seen = false;
+    var attempts: usize = 0;
+    while (attempts < 200 and !(eof_seen and terma_pty_is_alive() == 0)) : (attempts += 1) {
+        if (!eof_seen) {
+            fds[0].revents = 0;
+            _ = std.posix.poll(&fds, 20) catch 0;
+            while (total < buf.len) {
+                const n = terma_pty_read(buf[total..].ptr, buf.len - total);
+                if (n > 0) {
+                    total += @intCast(n);
+                } else if (n == 0) {
+                    break;
+                } else {
+                    eof_seen = true;
+                    break;
+                }
+            }
+        } else {
+            var empty = [_]std.posix.pollfd{};
+            _ = std.posix.poll(&empty, 5) catch 0;
+        }
+    }
+
+    const output = buf[0..total];
+    try std.testing.expect(std.mem.indexOf(u8, output, "TERMA_ABI_OK") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "31 95") != null);
+    try std.testing.expectEqual(@as(u8, 0), terma_pty_is_alive());
+
+    terma_pty_close();
+    try std.testing.expect(pty.masterFd() == null);
+    try std.testing.expectEqual(@as(u8, 0), terma_pty_is_alive());
+}
+
 test {
     std.testing.refAllDecls(abi);
+    std.testing.refAllDecls(pty);
     _ = abi;
+    _ = pty;
 }
