@@ -1,0 +1,9 @@
+.superpowers/
+.worktrees/
+.scala-build/
+.bsp/
+native/zig-out/
+native/.zig-cache/
+build/
+*.o
+*.a
