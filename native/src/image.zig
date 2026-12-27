@@ -319,6 +319,20 @@ test "decodeBytes rejects truncated/corrupt image and decodeFile rejects missing
     try std.testing.expectError(error.FileNotFound, decodeFile(alloc, "/nonexistent/logo.png"));
 }
 
+test "decodeBytes rejects oversized JPEG header before decompression" {
+    const alloc = std.testing.allocator;
+    var oversized = test_jpg_1x1;
+    const sof_idx = std.mem.indexOf(u8, &oversized, &.{ 0xff, 0xc0 }) orelse return error.MissingSofMarker;
+    // Patch SOF0 height and width (bytes +5..+8) to 20000 x 20000 (> TERMA_MAX_IMAGE_DIM = 16384).
+    std.mem.writeInt(u16, oversized[sof_idx + 5 ..][0..2], 20_000, .big);
+    std.mem.writeInt(u16, oversized[sof_idx + 7 ..][0..2], 20_000, .big);
+    try std.testing.expectError(error.InvalidImage, decodeBytes(alloc, &oversized));
+
+    // Also verify progressive SOF2 header with oversized dimensions is rejected cleanly.
+    oversized[sof_idx + 1] = 0xc2;
+    try std.testing.expectError(error.InvalidImage, decodeBytes(alloc, &oversized));
+}
+
 const test_c = struct {
     extern "c" fn unlink(path: [*:0]const u8) c_int;
 };

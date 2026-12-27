@@ -219,6 +219,12 @@ int terma_img_decode_jpeg(
         return TERMA_IMG_INVALID;
     }
 
+    size_t header_buf_size = 0;
+    if (!terma_checked_rgba_size((uint32_t)cinfo.image_width, (uint32_t)cinfo.image_height, &header_buf_size)) {
+        jpeg_destroy_decompress(&cinfo);
+        return TERMA_IMG_INVALID;
+    }
+
     int is_cmyk = (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK);
     cinfo.out_color_space = is_cmyk ? JCS_CMYK : JCS_RGB;
 
