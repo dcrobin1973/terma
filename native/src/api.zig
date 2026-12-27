@@ -1,6 +1,10 @@
 const std = @import("std");
 pub const abi = @import("abi.zig");
 pub const pty = @import("pty.zig");
+pub const telemetry = @import("telemetry.zig");
+pub const image = @import("image.zig");
+
+var telemetry_collector: telemetry.TelemetryCollector = .{};
 
 export fn terma_abi_version() callconv(.c) i32 {
     return abi.TERMA_ABI_VERSION;
@@ -103,13 +107,13 @@ export fn terma_reload_font(
 }
 
 export fn terma_poll_telemetry(out_stats: ?*abi.TermaTelemetry) callconv(.c) i32 {
-    _ = out_stats;
-    return -1;
+    const stats = out_stats orelse return -1;
+    return telemetry_collector.poll(stats);
 }
 
 export fn terma_get_static_sysinfo(out_info: ?*abi.TermaStaticSysInfo) callconv(.c) i32 {
-    _ = out_info;
-    return -1;
+    const info = out_info orelse return -1;
+    return telemetry.readStaticSysInfo(info);
 }
 
 export fn terma_clipboard_get(buf: ?[*]u8, cap: usize) callconv(.c) i32 {
@@ -190,9 +194,28 @@ test "terma_pty C ABI lifecycle and masterFd helper" {
     try std.testing.expectEqual(@as(u8, 0), terma_pty_is_alive());
 }
 
+test "terma_poll_telemetry and terma_get_static_sysinfo C ABI" {
+    try std.testing.expectEqual(@as(i32, -1), terma_poll_telemetry(null));
+    try std.testing.expectEqual(@as(i32, -1), terma_get_static_sysinfo(null));
+
+    var stats: abi.TermaTelemetry = undefined;
+    try std.testing.expectEqual(@as(i32, 0), terma_poll_telemetry(&stats));
+    try std.testing.expect(stats.mem_total_bytes > 0);
+    try std.testing.expect(stats.mem_used_bytes <= stats.mem_total_bytes);
+
+    var info: abi.TermaStaticSysInfo = undefined;
+    try std.testing.expectEqual(@as(i32, 0), terma_get_static_sysinfo(&info));
+    try std.testing.expect(std.mem.sliceTo(&info.os_name, 0).len > 0);
+    try std.testing.expect(std.mem.sliceTo(&info.kernel, 0).len > 0);
+}
+
 test {
     std.testing.refAllDecls(abi);
     std.testing.refAllDecls(pty);
+    std.testing.refAllDecls(telemetry);
+    std.testing.refAllDecls(image);
     _ = abi;
     _ = pty;
+    _ = telemetry;
+    _ = image;
 }

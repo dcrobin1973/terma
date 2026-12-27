@@ -20,6 +20,13 @@ fn configureNativeModule(b: *std.Build, module: *std.Build.Module) void {
     }
 }
 
+fn addImageShim(b: *std.Build, module: *std.Build.Module) void {
+    module.addCSourceFile(.{
+        .file = b.path("src/image_shim.c"),
+        .flags = &.{ "-std=c11", "-O2", "-Wall", "-Wextra" },
+    });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -30,6 +37,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     configureNativeModule(b, lib_mod);
+    addImageShim(b, lib_mod);
 
     const lib = b.addLibrary(.{
         .name = "terma_native",
@@ -44,6 +52,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     configureNativeModule(b, test_mod);
+    addImageShim(b, test_mod);
 
     const lib_tests = b.addTest(.{
         .root_module = test_mod,
@@ -71,8 +80,33 @@ pub fn build(b: *std.Build) void {
     });
     const run_pty_tests = b.addRunArtifact(pty_tests);
 
+    const telemetry_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/telemetry.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    configureNativeModule(b, telemetry_test_mod);
+    const telemetry_tests = b.addTest(.{
+        .root_module = telemetry_test_mod,
+    });
+    const run_telemetry_tests = b.addRunArtifact(telemetry_tests);
+
+    const image_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/image.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    configureNativeModule(b, image_test_mod);
+    addImageShim(b, image_test_mod);
+    const image_tests = b.addTest(.{
+        .root_module = image_test_mod,
+    });
+    const run_image_tests = b.addRunArtifact(image_tests);
+
     const test_step = b.step("test", "Run Zig native unit tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_abi_tests.step);
     test_step.dependOn(&run_pty_tests.step);
+    test_step.dependOn(&run_telemetry_tests.step);
+    test_step.dependOn(&run_image_tests.step);
 }
