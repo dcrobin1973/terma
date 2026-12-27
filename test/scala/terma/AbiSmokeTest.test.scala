@@ -1,5 +1,3 @@
-//> using dep org.scalameta::munit::1.1.0
-
 package terma
 
 import scala.scalanative.unsafe.sizeof
