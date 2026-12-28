@@ -1,0 +1,811 @@
+package terma
+
+import java.nio.charset.StandardCharsets
+import scala.scalanative.libc.{stdlib, string}
+import scala.scalanative.unsafe.*
+import scala.scalanative.unsigned.*
+import terma.config.{Config, LogoMode, Theme}
+import terma.deck.{DeckController, DeckLayout, StaticSysInfo, TelemetrySnapshot}
+import terma.ffi.*
+import terma.grid.{GridPoint, ScreenBuffer}
+import terma.input.{KeyEncoder, KeyMod, SdlKey, Selection, ShortcutAction, ShortcutRouter}
+import terma.vt.{MouseMode, TerminalCallbacks, TerminalEmulator}
+
+/** Pure host/loop helpers extracted from [[Main]] for headless unit testing. */
+object MainLoopHelpers:
+  val DefaultWinW: Int = 1280
+  val DefaultWinH: Int = 720
+  val PtyBatchBytes: Int = 65536
+  val PtyBatchNs: Long = 4_000_000L
+  val WheelScrollLines: Int = 3
+  val FontZoomStep: Float = 1.0f
+
+  /** Computes `terma_wait_events` timeout bounded by both `?2026h` deadline and next telemetry tick. */
+  def computeWaitTimeoutMs(syncRemainingMs: Int, telemetryRemainingMs: Long): Int =
+    val telClamped =
+      if telemetryRemainingMs <= 0L then 0L
+      else if telemetryRemainingMs > Int.MaxValue.toLong then Int.MaxValue.toLong
+      else telemetryRemainingMs
+    if syncRemainingMs > 0 then math.min(syncRemainingMs.toLong, telClamped).toInt
+    else telClamped.toInt
+
+  /** Maps drawable pixel coordinates `(xPx, yPx)` to 0-based shell `(col, row)`, matching `renderer.zig`.
+    *
+    * Returns `None` when the pointer lies inside the top deck or divider (`yPx < deckHeightPx`).
+    */
+  def pixelToShellCell(
+      xPx: Int,
+      yPx: Int,
+      deckHeightPx: Int,
+      cellW: Int,
+      cellH: Int,
+      cols: Int,
+      shellRows: Int
+  ): Option[(Int, Int)] =
+    if cellW <= 0 || cellH <= 0 || cols <= 0 || shellRows <= 0 then None
+    else
+      val shellY = yPx - math.max(0, deckHeightPx)
+      if shellY < 0 then None
+      else
+        val col = clampInt(math.max(0, xPx) / cellW, 0, cols - 1)
+        val row = clampInt(shellY / cellH, 0, shellRows - 1)
+        Some((col, row))
+
+  /** Clamps pixel coordinates into the visible shell cell range for drag/release tracking. */
+  def pixelToShellCellClamped(
+      xPx: Int,
+      yPx: Int,
+      deckHeightPx: Int,
+      cellW: Int,
+      cellH: Int,
+      cols: Int,
+      shellRows: Int
+  ): (Int, Int) =
+    if cols <= 0 || shellRows <= 0 then (0, 0)
+    else
+      val safeCellW = math.max(1, cellW)
+      val safeCellH = math.max(1, cellH)
+      val shellX = math.max(0, xPx)
+      val shellY = math.max(0, yPx - math.max(0, deckHeightPx))
+      val col = clampInt(shellX / safeCellW, 0, cols - 1)
+      val row = clampInt(shellY / safeCellH, 0, shellRows - 1)
+      (col, row)
+
+  /** Converts a shell-local `(col, screenRow)` into an absolute logical [[GridPoint]] including scrollback. */
+  def shellCellToLogical(screen: ScreenBuffer, col: Int, screenRow: Int): GridPoint =
+    val topLogical = math.max(0, screen.historySize - screen.viewportOffset)
+    val maxRow = math.max(0, screen.totalLines - 1)
+    GridPoint(clampInt(topLogical + screenRow, 0, maxRow), col)
+
+  /** Decides whether a `TERMA_EVENT_KEY` should be forwarded to [[KeyEncoder.encodeKey]].
+    *
+    * Because `SDL_StartTextInput` delivers printable characters via `TERMA_EVENT_TEXT`, plain
+    * printable keys and keypad digits/operators (when not in application keypad mode) are skipped
+    * here so characters are never emitted twice.
+    */
+  def shouldEncodeKey(sdlKey: Int, mods: Int, appKeypad: Boolean): Boolean =
+    if sdlKey == SdlKey.Unknown then return false
+    if (sdlKey >= SdlKey.Lctrl && sdlKey <= SdlKey.Rgui) ||
+      sdlKey == SdlKey.CapsLock ||
+      sdlKey == SdlKey.NumLockClear ||
+      sdlKey == SdlKey.ScrollLock
+    then return false
+
+    val hasCtrl = (mods & KeyMod.Ctrl) != 0
+    val hasAlt = (mods & KeyMod.Alt) != 0
+    val hasGui = (mods & KeyMod.Gui) != 0
+    if hasCtrl || hasAlt then return true
+    if hasGui then return false
+
+    sdlKey match
+      case SdlKey.Up | SdlKey.Down | SdlKey.Left | SdlKey.Right |
+           SdlKey.Home | SdlKey.End |
+           SdlKey.Insert | SdlKey.Delete | SdlKey.PageUp | SdlKey.PageDown |
+           SdlKey.F1 | SdlKey.F2 | SdlKey.F3 | SdlKey.F4 |
+           SdlKey.F5 | SdlKey.F6 | SdlKey.F7 | SdlKey.F8 |
+           SdlKey.F9 | SdlKey.F10 | SdlKey.F11 | SdlKey.F12 |
+           SdlKey.Return | SdlKey.Backspace | SdlKey.Tab | SdlKey.Escape |
+           SdlKey.KpEnter =>
+        true
+      case SdlKey.KpDivide | SdlKey.KpMultiply | SdlKey.KpMinus | SdlKey.KpPlus |
+           SdlKey.KpEquals | SdlKey.KpPeriod |
+           SdlKey.Kp0 | SdlKey.Kp1 | SdlKey.Kp2 | SdlKey.Kp3 | SdlKey.Kp4 |
+           SdlKey.Kp5 | SdlKey.Kp6 | SdlKey.Kp7 | SdlKey.Kp8 | SdlKey.Kp9 =>
+        appKeypad && (mods & KeyMod.Num) == 0
+      case _ =>
+        false
+
+  def clampFontSize(size: Float): Float =
+    math.max(Config.MinFontSize.toFloat, math.min(Config.MaxFontSize.toFloat, size))
+
+  def expandHome(rawPath: String, home: String): String =
+    if rawPath == null then ""
+    else
+      val trimmed = rawPath.trim
+      if trimmed == "~" && home.nonEmpty then home
+      else if trimmed.startsWith("~/") && home.nonEmpty then home + trimmed.substring(1)
+      else trimmed
+
+  def sdlMouseButtonToXterm(sdlButton: Int): Option[Int] = sdlButton match
+    case 1 => Some(0)
+    case 2 => Some(1)
+    case 3 => Some(2)
+    case _ => None
+
+  def sdlButtonMaskToXterm(buttonMask: Int): Int =
+    if (buttonMask & 0x01) != 0 then 0
+    else if (buttonMask & 0x02) != 0 then 1
+    else if (buttonMask & 0x04) != 0 then 2
+    else 3
+
+  def sanitizeCString(raw: String): String =
+    if raw == null then ""
+    else if raw.indexOf('\u0000') < 0 then raw
+    else raw.replace("\u0000", "")
+
+  private inline def clampInt(v: Int, lo: Int, hi: Int): Int =
+    if v < lo then lo
+    else if v > hi then hi
+    else v
+
+object Main:
+  private val EventCap: Int = 64
+  private val ClipboardCap: Int = 262144
+  private val FocusInBytes: Array[Byte] = "\u001b[I".getBytes(StandardCharsets.US_ASCII)
+  private val FocusOutBytes: Array[Byte] = "\u001b[O".getBytes(StandardCharsets.US_ASCII)
+
+  private final class CellBuffer:
+    var ptr: Ptr[Byte] = null
+    private var capacityCells: Int = 0
+
+    def ensureCapacity(cells: Int): Boolean =
+      val needed = math.max(1, cells)
+      if ptr != null && needed <= capacityCells then return true
+      val bytes = needed.toLong * 16L
+      val next = stdlib.malloc(bytes.toCSize)
+      if next == null then false
+      else
+        if ptr != null then stdlib.free(ptr)
+        ptr = next
+        capacityCells = needed
+        true
+
+    def free(): Unit =
+      if ptr != null then
+        stdlib.free(ptr)
+        ptr = null
+        capacityCells = 0
+
+  def main(args: Array[String]): Unit =
+    val code = run()
+    if code != 0 then sys.exit(code)
+
+  private def run(): Int =
+    val configPath = Config.defaultPath
+    val homeDir = sys.env.getOrElse("HOME", "")
+    var config = Config.loadOrDefault(configPath)
+    var theme = config.resolvedTheme
+    var shortcutRouter = config.keybinds.toShortcutRouter
+    var activeFontSize = config.font.size
+
+    val initRc = Zone {
+      NativeApi.terma_init(
+        toCString(config.font.family),
+        config.font.size,
+        boolToUByte(config.font.ligatures),
+        MainLoopHelpers.DefaultWinW,
+        MainLoopHelpers.DefaultWinH
+      )
+    }
+    if initRc != 0 then
+      System.err.println(s"[terma] Error: failed to initialize native window/font/renderer (code $initRc)")
+      return 1
+
+    val shellBuf = new CellBuffer()
+    val deckBuf = new CellBuffer()
+    val ptyReadPtr = stdlib.malloc(MainLoopHelpers.PtyBatchBytes.toCSize).asInstanceOf[Ptr[CUnsignedChar]]
+    val clipPtr = stdlib.malloc(ClipboardCap.toCSize).asInstanceOf[Ptr[CChar]]
+    val eventPtr = stdlib.malloc((EventCap.toLong * sizeof[TermaEvent].toLong).toCSize).asInstanceOf[Ptr[TermaEvent]]
+    val cursorPtr = stdlib.malloc(sizeof[TermaCursor]).asInstanceOf[Ptr[TermaCursor]]
+    val deckFramePtr = stdlib.malloc(sizeof[TermaDeckFrame]).asInstanceOf[Ptr[TermaDeckFrame]]
+    val metricsPtr = stdlib.malloc(sizeof[TermaMetrics]).asInstanceOf[Ptr[TermaMetrics]]
+    val telemetryPtr = stdlib.malloc(sizeof[TermaTelemetry]).asInstanceOf[Ptr[TermaTelemetry]]
+    val sysInfoPtr = stdlib.malloc(sizeof[TermaStaticSysInfo]).asInstanceOf[Ptr[TermaStaticSysInfo]]
+
+    var logoTexId: Int = 0
+    var ptySpawned: Boolean = false
+
+    try
+      if ptyReadPtr == null || clipPtr == null || eventPtr == null ||
+        cursorPtr == null || deckFramePtr == null || metricsPtr == null ||
+        telemetryPtr == null || sysInfoPtr == null
+      then
+        System.err.println("[terma] Error: failed to allocate native buffers")
+        return 1
+
+      val ptyScalaBuf = new Array[Byte](MainLoopHelpers.PtyBatchBytes)
+      val textScalaBuf = new Array[Byte](32)
+
+      val staticSysInfo = readStaticSysInfo(sysInfoPtr)
+      var latestTelemetry = pollTelemetry(telemetryPtr, TelemetrySnapshot(0.0f, 0L, 0L, Float.NaN, 0L))
+      var nextTelemetryMs = System.currentTimeMillis() + config.deck.refreshMs.toLong
+
+      if config.deck.logoMode == LogoMode.Image then
+        logoTexId = loadLogo(config.deck.logoPath, homeDir)
+
+      val deckController = new DeckController(config, logoTexId)
+      val selection = new Selection()
+
+      var cellW = 10
+      var cellH = 20
+      var winW = MainLoopHelpers.DefaultWinW
+      var winH = MainLoopHelpers.DefaultWinH
+      if NativeApi.terma_get_metrics(metricsPtr) == 0 then
+        cellW = math.max(1, metricsPtr._1)
+        cellH = math.max(1, metricsPtr._2)
+        winW = math.max(1, metricsPtr._3)
+        winH = math.max(1, metricsPtr._4)
+
+      var layout = deckController.computeLayout(winW, winH, cellW, cellH)
+      var cols = math.max(1, winW / cellW)
+      var shellRows = math.max(1, layout.shellRows)
+
+      if !shellBuf.ensureCapacity(shellRows * cols) ||
+        (layout.visible && !deckBuf.ensureCapacity(layout.deckRows * cols))
+      then
+        System.err.println("[terma] Error: failed to allocate initial render cell buffers")
+        return 1
+
+      var shellDirty = true
+      var deckDirty = true
+      var needsLayoutSync = false
+      var mouseTrackingDragButton: Option[Int] = None
+      var lastMouseX: Int = 0
+      var lastMouseY: Int = 0
+
+      val callbacks = new TerminalCallbacks:
+        override def onAltScreenChanged(active: Boolean): Unit =
+          selection.clear()
+          mouseTrackingDragButton = None
+          if deckController.onAltScreenChanged(active) then
+            needsLayoutSync = true
+          shellDirty = true
+          deckDirty = true
+
+        override def onTitleChanged(title: String): Unit =
+          val safeTitle = MainLoopHelpers.sanitizeCString(title)
+          Zone {
+            NativeApi.terma_set_window_title(toCString(safeTitle))
+          }
+
+        override def onClipboardWrite(text: String): Unit =
+          setClipboard(text)
+
+        override def onPtyReply(bytes: Array[Byte]): Unit =
+          writePtyAll(bytes)
+
+      val emulator = new TerminalEmulator(
+        initialCols = cols,
+        initialRows = shellRows,
+        scrollbackLimit = config.terminal.scrollback,
+        callbacks = callbacks
+      )
+
+      def syncLayoutAndPty(forceResize: Boolean): Unit =
+        if NativeApi.terma_get_metrics(metricsPtr) == 0 then
+          cellW = math.max(1, metricsPtr._1)
+          cellH = math.max(1, metricsPtr._2)
+          winW = math.max(1, metricsPtr._3)
+          winH = math.max(1, metricsPtr._4)
+        val nextLayout = deckController.computeLayout(winW, winH, cellW, cellH)
+        val nextCols = math.max(1, winW / cellW)
+        val nextShellRows = math.max(1, nextLayout.shellRows)
+        val changed =
+          forceResize ||
+            nextCols != cols ||
+            nextShellRows != shellRows ||
+            nextLayout != layout
+
+        layout = nextLayout
+        cols = nextCols
+        shellRows = nextShellRows
+        shellBuf.ensureCapacity(shellRows * cols)
+        if layout.visible then
+          deckBuf.ensureCapacity(layout.deckRows * cols)
+
+        if changed then
+          val remapped = emulator.resizeWithSelection(cols, shellRows, selection.currentSpan)
+          selection.setSpan(remapped)
+          val pxW = clampU16(cols * cellW)
+          val pxH = clampU16(shellRows * cellH)
+          if ptySpawned then
+            NativeApi.terma_pty_resize(clampU16(cols), clampU16(shellRows), pxW, pxH)
+          shellDirty = true
+          deckDirty = true
+
+      def snapViewportToBottom(): Unit =
+        if emulator.screen.viewportOffset != 0 then
+          emulator.screen.setViewportOffset(0)
+          shellDirty = true
+
+      def renderNow(): Unit =
+        if !shellBuf.ensureCapacity(shellRows * cols) then return
+        if layout.visible && !deckBuf.ensureCapacity(layout.deckRows * cols) then return
+
+        val screen = emulator.screen
+        screen.exportViewport(shellBuf.ptr, theme.fullPalette256, theme.fgRgba, selection.currentSpan)
+
+        val modes = emulator.modes
+        val cursorVisible = modes.cursorVisible && screen.viewportOffset == 0
+        cursorPtr._1 = emulator.cursorRow
+        cursorPtr._2 = emulator.cursorCol
+        cursorPtr._3 = theme.cursorRgba.toUInt
+        cursorPtr._4 = modes.cursorStyle.toAbiByte
+        cursorPtr._5 = boolToUByte(cursorVisible)
+
+        if layout.visible then
+          deckController.renderCells(deckBuf.ptr, layout, cols, latestTelemetry, staticSysInfo, theme)
+          val logoBounds = deckController.logoSlotBounds(layout, cellW, cellH)
+          deckFramePtr._1 = 1.toUByte
+          deckFramePtr._2 = layout.deckHeightPx
+          deckFramePtr._3 = theme.bgRgba(config.deck.opacity).toUInt
+          deckFramePtr._4 = theme.borderRgba.toUInt
+          deckFramePtr._5 = deckBuf.ptr.asInstanceOf[Ptr[TermaCell]]
+          deckFramePtr._6 = layout.deckRows
+          deckFramePtr._7 = cols
+          deckFramePtr._8 = logoTexId.toUInt
+          deckFramePtr._9 = logoBounds.x
+          deckFramePtr._10 = logoBounds.y
+          deckFramePtr._11 = logoBounds.w
+          deckFramePtr._12 = logoBounds.h
+        else
+          deckFramePtr._1 = 0.toUByte
+          deckFramePtr._2 = 0
+          deckFramePtr._3 = 0.toUInt
+          deckFramePtr._4 = 0.toUInt
+          deckFramePtr._5 = null
+          deckFramePtr._6 = 0
+          deckFramePtr._7 = 0
+          deckFramePtr._8 = 0.toUInt
+          deckFramePtr._9 = 0
+          deckFramePtr._10 = 0
+          deckFramePtr._11 = 0
+          deckFramePtr._12 = 0
+
+        NativeApi.terma_render_frame(
+          shellBuf.ptr.asInstanceOf[Ptr[TermaCell]],
+          shellRows,
+          cols,
+          theme.bgRgba(config.window.opacity).toUInt,
+          cursorPtr,
+          deckFramePtr
+        )
+        screen.clearDirty()
+        shellDirty = false
+        deckDirty = false
+
+      def handleShortcut(action: ShortcutAction): Unit = action match
+        case ShortcutAction.ToggleDeck =>
+          if deckController.toggleManual() then
+            syncLayoutAndPty(forceResize = false)
+            shellDirty = true
+            deckDirty = true
+
+        case ShortcutAction.ReloadConfig =>
+          Config.reload(configPath, config) match
+            case Left(err) =>
+              System.err.println(s"[terma] Warning: failed to reload config '$configPath': $err; keeping current config")
+            case Right(res) =>
+              var nextFont = res.config.font
+              var fontReloaded = false
+              if res.fontChanged then
+                if reloadFont(nextFont.family, nextFont.size, nextFont.ligatures) then
+                  activeFontSize = nextFont.size
+                  fontReloaded = true
+                else
+                  System.err.println(
+                    s"[terma] Warning: failed to reload font '${nextFont.family}' at ${nextFont.size}pt; keeping previous font"
+                  )
+                  nextFont = config.font
+              if res.logoChanged then
+                val nextTexId =
+                  if res.config.deck.logoMode == LogoMode.Image then
+                    loadLogo(res.config.deck.logoPath, homeDir)
+                  else 0
+                if logoTexId != 0 then
+                  NativeApi.terma_unload_logo_image(logoTexId.toUInt)
+                logoTexId = nextTexId
+
+              val nextCfg = res.config.copy(font = nextFont)
+              config = nextCfg
+              theme = nextCfg.resolvedTheme
+              shortcutRouter = nextCfg.keybinds.toShortcutRouter
+              val deckChanged = deckController.applyConfig(nextCfg, logoTexId)
+
+              val nowMs = System.currentTimeMillis()
+              if nextTelemetryMs - nowMs > nextCfg.deck.refreshMs.toLong then
+                nextTelemetryMs = nowMs + nextCfg.deck.refreshMs.toLong
+
+              if fontReloaded || deckChanged then
+                syncLayoutAndPty(forceResize = false)
+              shellDirty = true
+              deckDirty = true
+
+        case ShortcutAction.Copy =>
+          val text = selection.extractText(emulator.screen)
+          if text.nonEmpty then setClipboard(text)
+
+        case ShortcutAction.Paste =>
+          val text = getClipboard(clipPtr)
+          if text.nonEmpty then
+            snapViewportToBottom()
+            val encoded = KeyEncoder.encodePaste(text, emulator.modes.bracketedPaste)
+            writePtyAll(encoded)
+
+        case ShortcutAction.FontIncrease =>
+          adjustFontSize(MainLoopHelpers.FontZoomStep)
+
+        case ShortcutAction.FontDecrease =>
+          adjustFontSize(-MainLoopHelpers.FontZoomStep)
+
+        case ShortcutAction.ScrollPageUp =>
+          val page = math.max(1, shellRows - 1)
+          emulator.screen.scrollViewport(page)
+          shellDirty = true
+
+        case ShortcutAction.ScrollPageDown =>
+          val page = math.max(1, shellRows - 1)
+          emulator.screen.scrollViewport(-page)
+          shellDirty = true
+
+      def adjustFontSize(delta: Float): Unit =
+        val nextSize = MainLoopHelpers.clampFontSize(activeFontSize + delta)
+        if nextSize != activeFontSize then
+          if reloadFont(config.font.family, nextSize, config.font.ligatures) then
+            activeFontSize = nextSize
+            syncLayoutAndPty(forceResize = false)
+            shellDirty = true
+            deckDirty = true
+          else
+            System.err.println(
+              s"[terma] Warning: failed to reload font '${config.font.family}' at ${nextSize}pt"
+            )
+
+      def handleMouseDown(xPx: Int, yPx: Int, button: Int, mods: Int): Unit =
+        lastMouseX = xPx
+        lastMouseY = yPx
+        val deckH = if layout.visible then layout.deckHeightPx else 0
+        val modes = emulator.modes
+        val trackMouse = modes.mouseMode != MouseMode.None && modes.mouseSgr && (mods & KeyMod.Shift) == 0
+
+        MainLoopHelpers.pixelToShellCell(xPx, yPx, deckH, cellW, cellH, cols, shellRows) match
+          case None =>
+            ()
+          case Some((col, row)) =>
+            if trackMouse then
+              MainLoopHelpers.sdlMouseButtonToXterm(button).foreach { xtermBtn =>
+                mouseTrackingDragButton = Some(xtermBtn)
+                writePtyAll(KeyEncoder.encodeMouseSgr(xtermBtn, col + 1, row + 1, pressed = true, mods))
+              }
+            else if button == 1 then
+              val pt = MainLoopHelpers.shellCellToLogical(emulator.screen, col, row)
+              selection.startDrag(pt)
+              shellDirty = true
+
+      def handleMouseUp(xPx: Int, yPx: Int, button: Int, mods: Int): Unit =
+        lastMouseX = xPx
+        lastMouseY = yPx
+        val deckH = if layout.visible then layout.deckHeightPx else 0
+        val modes = emulator.modes
+        val trackMouse = modes.mouseMode != MouseMode.None && modes.mouseSgr && (mods & KeyMod.Shift) == 0
+
+        if mouseTrackingDragButton.isDefined then
+          MainLoopHelpers.sdlMouseButtonToXterm(button).foreach { xtermBtn =>
+            if modes.mouseMode != MouseMode.X10 && modes.mouseSgr then
+              val (col, row) =
+                MainLoopHelpers.pixelToShellCellClamped(xPx, yPx, deckH, cellW, cellH, cols, shellRows)
+              writePtyAll(KeyEncoder.encodeMouseSgr(xtermBtn, col + 1, row + 1, pressed = false, mods))
+            if mouseTrackingDragButton.contains(xtermBtn) then
+              mouseTrackingDragButton = None
+          }
+        else if selection.isDragging && button == 1 then
+          val (col, row) =
+            MainLoopHelpers.pixelToShellCellClamped(xPx, yPx, deckH, cellW, cellH, cols, shellRows)
+          val pt = MainLoopHelpers.shellCellToLogical(emulator.screen, col, row)
+          selection.endDrag(pt)
+          selection.currentSpan.foreach { span =>
+            if span.start == span.end then selection.clear()
+          }
+          shellDirty = true
+        else if trackMouse && modes.mouseMode != MouseMode.X10 then
+          MainLoopHelpers.pixelToShellCell(xPx, yPx, deckH, cellW, cellH, cols, shellRows).foreach {
+            case (col, row) =>
+              MainLoopHelpers.sdlMouseButtonToXterm(button).foreach { xtermBtn =>
+                writePtyAll(KeyEncoder.encodeMouseSgr(xtermBtn, col + 1, row + 1, pressed = false, mods))
+              }
+          }
+
+      def handleMouseMove(xPx: Int, yPx: Int, buttonMask: Int, mods: Int): Unit =
+        lastMouseX = xPx
+        lastMouseY = yPx
+        val deckH = if layout.visible then layout.deckHeightPx else 0
+        val modes = emulator.modes
+        val trackMouse = modes.mouseMode != MouseMode.None && modes.mouseSgr && (mods & KeyMod.Shift) == 0
+
+        if selection.isDragging then
+          val (col, row) =
+            MainLoopHelpers.pixelToShellCellClamped(xPx, yPx, deckH, cellW, cellH, cols, shellRows)
+          val pt = MainLoopHelpers.shellCellToLogical(emulator.screen, col, row)
+          selection.updateDrag(pt)
+          shellDirty = true
+        else if trackMouse then
+          val shouldReport =
+            modes.mouseMode == MouseMode.AnyEvent ||
+              (modes.mouseMode == MouseMode.ButtonEvent && buttonMask != 0)
+          if shouldReport then
+            val cellOpt =
+              if buttonMask != 0 then
+                Some(MainLoopHelpers.pixelToShellCellClamped(xPx, yPx, deckH, cellW, cellH, cols, shellRows))
+              else
+                MainLoopHelpers.pixelToShellCell(xPx, yPx, deckH, cellW, cellH, cols, shellRows)
+            cellOpt.foreach { case (col, row) =>
+              val xtermBtn = mouseTrackingDragButton.getOrElse(MainLoopHelpers.sdlButtonMaskToXterm(buttonMask))
+              writePtyAll(KeyEncoder.encodeMouseSgr(xtermBtn | 32, col + 1, row + 1, pressed = true, mods))
+            }
+
+      def handleMouseWheel(dy: Int, mods: Int): Unit =
+        if dy == 0 then return
+        val modes = emulator.modes
+        val trackMouse = modes.mouseMode != MouseMode.None && modes.mouseSgr && (mods & KeyMod.Shift) == 0
+        if trackMouse then
+          val deckH = if layout.visible then layout.deckHeightPx else 0
+          MainLoopHelpers.pixelToShellCell(lastMouseX, lastMouseY, deckH, cellW, cellH, cols, shellRows).foreach {
+            case (col, row) =>
+              val btn = if dy > 0 then 64 else 65
+              val repeats = math.min(10, math.abs(dy))
+              var i = 0
+              while i < repeats do
+                writePtyAll(KeyEncoder.encodeMouseSgr(btn, col + 1, row + 1, pressed = true, mods))
+                i += 1
+          }
+        else
+          emulator.screen.scrollViewport(dy * MainLoopHelpers.WheelScrollLines)
+          shellDirty = true
+
+      val shellPath = config.terminal.resolvedShell
+      val spawnRc = Zone {
+        NativeApi.terma_pty_spawn(toCString(shellPath), clampU16(cols), clampU16(shellRows))
+      }
+      if spawnRc != 0 then
+        System.err.println(s"[terma] Error: failed to spawn shell '$shellPath' (code $spawnRc)")
+        return 1
+      ptySpawned = true
+      NativeApi.terma_pty_resize(
+        clampU16(cols),
+        clampU16(shellRows),
+        clampU16(cols * cellW),
+        clampU16(shellRows * cellH)
+      )
+
+      // Render initial frame immediately so the top deck and prompt frame appear without delay.
+      renderNow()
+
+      var running = true
+      var ptyPending = false
+
+      while running && NativeApi.terma_pty_is_alive().toInt == 1 do
+        val nowMs = System.currentTimeMillis()
+        val syncRem = emulator.remainingSyncMs(nowMs)
+        val telRem = math.max(0L, nextTelemetryMs - nowMs)
+        val timeoutMs =
+          if ptyPending then 0
+          else MainLoopHelpers.computeWaitTimeoutMs(syncRem, telRem)
+
+        val evCount = NativeApi.terma_wait_events(timeoutMs, eventPtr, EventCap)
+        var ptyReadable = ptyPending
+        ptyPending = false
+        var resizePending = false
+
+        var i = 0
+        while i < evCount && running do
+          val ev = eventPtr + i
+          ev._1 match
+            case TermaAbi.EventQuit =>
+              running = false
+            case TermaAbi.EventPtyReadable =>
+              ptyReadable = true
+            case TermaAbi.EventResize =>
+              resizePending = true
+            case TermaAbi.EventFocus =>
+              if emulator.modes.focusReporting then
+                writePtyAll(if ev._2 != 0 then FocusInBytes else FocusOutBytes)
+            case TermaAbi.EventKey =>
+              val sdlKey = ev._2
+              val mods = ev._5.toInt
+              shortcutRouter.matchKey(sdlKey, mods) match
+                case Some(action) =>
+                  handleShortcut(action)
+                case None =>
+                  val modes = emulator.modes
+                  if MainLoopHelpers.shouldEncodeKey(sdlKey, mods, modes.appKeypad) then
+                    val encoded = KeyEncoder.encodeKey(sdlKey, mods, modes)
+                    if encoded.nonEmpty then
+                      snapViewportToBottom()
+                      writePtyAll(encoded)
+            case TermaAbi.EventText =>
+              val len = math.min(32, ev._7.toInt)
+              if len > 0 then
+                val textPtr = ev.at6.asInstanceOf[Ptr[CChar]]
+                var k = 0
+                while k < len do
+                  textScalaBuf(k) = textPtr(k)
+                  k += 1
+                snapViewportToBottom()
+                writePtySlice(textScalaBuf, len)
+            case TermaAbi.EventMouseDown =>
+              handleMouseDown(ev._2, ev._3, ev._4, ev._5.toInt)
+            case TermaAbi.EventMouseUp =>
+              handleMouseUp(ev._2, ev._3, ev._4, ev._5.toInt)
+            case TermaAbi.EventMouseMove =>
+              handleMouseMove(ev._2, ev._3, ev._4, ev._5.toInt)
+            case TermaAbi.EventMouseWheel =>
+              handleMouseWheel(ev._3, ev._5.toInt)
+            case _ =>
+              ()
+          i += 1
+
+        if running && resizePending then
+          syncLayoutAndPty(forceResize = false)
+
+        if running && ptyReadable then
+          val startNs = System.nanoTime()
+          var totalRead = 0
+          var keepReading = true
+          while keepReading && totalRead < MainLoopHelpers.PtyBatchBytes do
+            val remaining = MainLoopHelpers.PtyBatchBytes - totalRead
+            val n = NativeApi.terma_pty_read(ptyReadPtr, remaining.toCSize).toLong
+            if n > 0L then
+              val chunk = n.toInt
+              string.memcpy(ptyScalaBuf.at(0), ptyReadPtr.asInstanceOf[Ptr[Byte]], chunk.toCSize)
+              emulator.feed(ptyScalaBuf, chunk)
+              totalRead += chunk
+              shellDirty = true
+              if (System.nanoTime() - startNs) >= MainLoopHelpers.PtyBatchNs then
+                ptyPending = true
+                keepReading = false
+            else if n == 0L then
+              keepReading = false
+            else
+              running = false
+              keepReading = false
+
+          if running && totalRead >= MainLoopHelpers.PtyBatchBytes then
+            ptyPending = true
+
+        if running && needsLayoutSync then
+          needsLayoutSync = false
+          syncLayoutAndPty(forceResize = false)
+
+        if running then
+          val afterIoMs = System.currentTimeMillis()
+          if afterIoMs >= nextTelemetryMs then
+            latestTelemetry = pollTelemetry(telemetryPtr, latestTelemetry)
+            nextTelemetryMs = afterIoMs + config.deck.refreshMs.toLong
+            deckDirty = true
+
+          val canRender = !emulator.isSyncOutputActive(afterIoMs)
+          if canRender && (shellDirty || deckDirty || emulator.screen.hasDirtyRows) then
+            renderNow()
+      0
+    finally
+      shellBuf.free()
+      deckBuf.free()
+      if ptyReadPtr != null then stdlib.free(ptyReadPtr.asInstanceOf[Ptr[Byte]])
+      if clipPtr != null then stdlib.free(clipPtr.asInstanceOf[Ptr[Byte]])
+      if eventPtr != null then stdlib.free(eventPtr.asInstanceOf[Ptr[Byte]])
+      if cursorPtr != null then stdlib.free(cursorPtr.asInstanceOf[Ptr[Byte]])
+      if deckFramePtr != null then stdlib.free(deckFramePtr.asInstanceOf[Ptr[Byte]])
+      if metricsPtr != null then stdlib.free(metricsPtr.asInstanceOf[Ptr[Byte]])
+      if telemetryPtr != null then stdlib.free(telemetryPtr.asInstanceOf[Ptr[Byte]])
+      if sysInfoPtr != null then stdlib.free(sysInfoPtr.asInstanceOf[Ptr[Byte]])
+      if logoTexId != 0 then
+        NativeApi.terma_unload_logo_image(logoTexId.toUInt)
+      if ptySpawned then
+        NativeApi.terma_pty_close()
+      NativeApi.terma_shutdown()
+
+  private def loadLogo(rawPath: String, homeDir: String): Int =
+    val expanded = MainLoopHelpers.expandHome(rawPath, homeDir)
+    if expanded.isEmpty then 0
+    else
+      val texId = Zone {
+        NativeApi.terma_load_logo_image(toCString(expanded)).toInt
+      }
+      if texId == 0 then
+        System.err.println(s"[terma] Warning: failed to load deck logo image '$expanded'; falling back to ASCII logo")
+      texId
+
+  private def reloadFont(family: String, size: Float, ligatures: Boolean): Boolean =
+    Zone {
+      NativeApi.terma_reload_font(
+        toCString(family),
+        size,
+        boolToUByte(ligatures)
+      ) == 0
+    }
+
+  private def getClipboard(buf: Ptr[CChar]): String =
+    val n = NativeApi.terma_clipboard_get(buf, ClipboardCap.toCSize)
+    if n <= 0 then ""
+    else
+      val safeLen = math.min(n, ClipboardCap - 1)
+      val bytes = new Array[Byte](safeLen)
+      string.memcpy(bytes.at(0), buf.asInstanceOf[Ptr[Byte]], safeLen.toCSize)
+      new String(bytes, StandardCharsets.UTF_8)
+
+  private def setClipboard(text: String): Unit =
+    val safe = MainLoopHelpers.sanitizeCString(text)
+    Zone {
+      NativeApi.terma_clipboard_set(toCString(safe))
+    }
+
+  private def writePtyAll(bytes: Array[Byte]): Unit =
+    if bytes == null || bytes.isEmpty then return
+    writePtySlice(bytes, bytes.length)
+
+  private def writePtySlice(bytes: Array[Byte], length: Int): Unit =
+    val safeLen = math.min(length, bytes.length)
+    var offset = 0
+    var retries = 0
+    while offset < safeLen && retries < 8 do
+      val ptr = bytes.at(offset).asInstanceOf[Ptr[CUnsignedChar]]
+      val rem = (safeLen - offset).toCSize
+      val written = NativeApi.terma_pty_write(ptr, rem).toLong
+      if written > 0L then
+        offset += written.toInt
+        retries = 0
+      else if written == 0L then
+        retries += 1
+      else
+        return
+
+  private def pollTelemetry(
+      telemetryPtr: Ptr[TermaTelemetry],
+      fallback: TelemetrySnapshot
+  ): TelemetrySnapshot =
+    if NativeApi.terma_poll_telemetry(telemetryPtr) == 0 then
+      TelemetrySnapshot(
+        cpuPercent = telemetryPtr._1,
+        memUsedBytes = telemetryPtr._2.toLong,
+        memTotalBytes = telemetryPtr._3.toLong,
+        tempCelsius = telemetryPtr._4,
+        uptimeSeconds = telemetryPtr._5.toLong
+      )
+    else fallback
+
+  private def readStaticSysInfo(infoPtr: Ptr[TermaStaticSysInfo]): StaticSysInfo =
+    if NativeApi.terma_get_static_sysinfo(infoPtr) == 0 then
+      StaticSysInfo(
+        osName = readFixedCString(infoPtr.at1.asInstanceOf[Ptr[CChar]], 128),
+        hostName = readFixedCString(infoPtr.at2.asInstanceOf[Ptr[CChar]], 128),
+        kernel = readFixedCString(infoPtr.at3.asInstanceOf[Ptr[CChar]], 128),
+        wmName = readFixedCString(infoPtr.at4.asInstanceOf[Ptr[CChar]], 128),
+        shellName = readFixedCString(infoPtr.at5.asInstanceOf[Ptr[CChar]], 128)
+      )
+    else StaticSysInfo("Linux", "", "", "", "")
+
+  private def readFixedCString(ptr: Ptr[CChar], maxLen: Int): String =
+    val bytes = new Array[Byte](maxLen)
+    var len = 0
+    while len < maxLen && ptr(len) != 0.toByte do
+      bytes(len) = ptr(len)
+      len += 1
+    new String(bytes, 0, len, StandardCharsets.UTF_8)
+
+  private inline def boolToUByte(v: Boolean): UByte =
+    if v then 1.toUByte else 0.toUByte
+
+  private inline def clampU16(v: Int): UShort =
+    if v < 0 then 0.toUShort
+    else if v > 65535 then 65535.toUShort
+    else v.toUShort

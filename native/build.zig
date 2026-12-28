@@ -20,24 +20,36 @@ fn configureNativeModule(b: *std.Build, module: *std.Build.Module) void {
     }
 }
 
-fn addImageShim(b: *std.Build, module: *std.Build.Module) void {
+fn addImageShim(b: *std.Build, module: *std.Build.Module, disable_ubsan: bool) void {
+    const flags: []const []const u8 = if (disable_ubsan)
+        &.{ "-std=c11", "-O2", "-Wall", "-Wextra", "-fno-sanitize=undefined" }
+    else
+        &.{ "-std=c11", "-O2", "-Wall", "-Wextra" };
     module.addCSourceFile(.{
         .file = b.path("src/image_shim.c"),
-        .flags = &.{ "-std=c11", "-O2", "-Wall", "-Wextra" },
+        .flags = flags,
     });
 }
 
-fn addFontShim(b: *std.Build, module: *std.Build.Module) void {
+fn addFontShim(b: *std.Build, module: *std.Build.Module, disable_ubsan: bool) void {
+    const flags: []const []const u8 = if (disable_ubsan)
+        &.{ "-std=c11", "-O2", "-Wall", "-Wextra", "-fno-sanitize=undefined" }
+    else
+        &.{ "-std=c11", "-O2", "-Wall", "-Wextra" };
     module.addCSourceFile(.{
         .file = b.path("src/font_shim.c"),
-        .flags = &.{ "-std=c11", "-O2", "-Wall", "-Wextra" },
+        .flags = flags,
     });
 }
 
-fn addSdlGlShim(b: *std.Build, module: *std.Build.Module) void {
+fn addSdlGlShim(b: *std.Build, module: *std.Build.Module, disable_ubsan: bool) void {
+    const flags: []const []const u8 = if (disable_ubsan)
+        &.{ "-std=c11", "-O2", "-Wall", "-Wextra", "-fno-sanitize=undefined" }
+    else
+        &.{ "-std=c11", "-O2", "-Wall", "-Wextra" };
     module.addCSourceFile(.{
         .file = b.path("src/sdl_gl_shim.c"),
-        .flags = &.{ "-std=c11", "-O2", "-Wall", "-Wextra" },
+        .flags = flags,
     });
 }
 
@@ -51,9 +63,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     configureNativeModule(b, lib_mod);
-    addImageShim(b, lib_mod);
-    addFontShim(b, lib_mod);
-    addSdlGlShim(b, lib_mod);
+    addImageShim(b, lib_mod, true);
+    addFontShim(b, lib_mod, true);
+    addSdlGlShim(b, lib_mod, true);
 
     const lib = b.addLibrary(.{
         .name = "terma_native",
@@ -68,9 +80,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     configureNativeModule(b, test_mod);
-    addImageShim(b, test_mod);
-    addFontShim(b, test_mod);
-    addSdlGlShim(b, test_mod);
+    addImageShim(b, test_mod, false);
+    addFontShim(b, test_mod, false);
+    addSdlGlShim(b, test_mod, false);
 
     const lib_tests = b.addTest(.{
         .root_module = test_mod,
@@ -115,7 +127,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     configureNativeModule(b, image_test_mod);
-    addImageShim(b, image_test_mod);
+    addImageShim(b, image_test_mod, false);
     const image_tests = b.addTest(.{
         .root_module = image_test_mod,
     });
@@ -127,7 +139,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     configureNativeModule(b, font_test_mod);
-    addFontShim(b, font_test_mod);
+    addFontShim(b, font_test_mod, false);
     const font_tests = b.addTest(.{
         .root_module = font_test_mod,
     });
@@ -139,9 +151,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     configureNativeModule(b, renderer_test_mod);
-    addImageShim(b, renderer_test_mod);
-    addFontShim(b, renderer_test_mod);
-    addSdlGlShim(b, renderer_test_mod);
+    addImageShim(b, renderer_test_mod, false);
+    addFontShim(b, renderer_test_mod, false);
+    addSdlGlShim(b, renderer_test_mod, false);
     const renderer_tests = b.addTest(.{
         .root_module = renderer_test_mod,
     });
@@ -153,7 +165,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     configureNativeModule(b, window_test_mod);
-    addSdlGlShim(b, window_test_mod);
+    addSdlGlShim(b, window_test_mod, false);
     const window_tests = b.addTest(.{
         .root_module = window_test_mod,
     });
