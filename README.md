@@ -102,6 +102,24 @@ install -Dm644 assets/terma-32.png ~/.local/share/icons/hicolor/32x32/apps/terma
 install -Dm644 assets/terma-icon.png ~/.local/share/icons/hicolor/256x256/apps/terma.png
 ```
 
+### Build & Install Flatpak
+
+Terma ships a standalone Flatpak bundle builder (`org.freedesktop.Platform//26.08`, App ID `io.github.dcrobin1973.Terma`) under [`packaging/flatpak/`](packaging/flatpak/) — no `flatpak-builder` required:
+
+```bash
+# Ensure the Freedesktop 26.08 runtime is available
+flatpak install --user flathub org.freedesktop.Platform//26.08
+
+# Build dist/terma.flatpak
+make flatpak
+
+# Install and launch Terma via Flatpak
+flatpak install --user dist/terma.flatpak
+flatpak run io.github.dcrobin1973.Terma
+```
+
+> Inside Flatpak, `terma-flatpak` bridges your interactive shell and `-e` commands to the host via `flatpak-spawn --host` so your normal shell (`fish`/`zsh`/`bash`) and host CLI tools work seamlessly. A `flatpak-builder` manifest is also included at [`packaging/flatpak/io.github.dcrobin1973.Terma.yml`](packaging/flatpak/io.github.dcrobin1973.Terma.yml).
+
 ---
 
 ## CLI Usage (`xdg-terminal-exec` Compatible)
