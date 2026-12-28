@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.dcrobin1973.Terma</id>
+  <name>Terma</name>
+  <summary>Transparent Wayland terminal emulator with a live fastfetch deck</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.dcrobin1973">
+    <name>DC Robinson</name>
+  </developer>
+  <description>
+    <p>
+      Terma is a standalone native Linux/Wayland terminal emulator built in Scala 3
+      (Scala Native) and Zig with OpenGL 3.3 GPU text rendering.
+    </p>
+    <p>
+      It features an always-visible top live fastfetch deck displaying 1 Hz CPU,
+      RAM, temperature, uptime, and live active shell stats alongside a customizable
+      PNG/JPEG/WebP or ASCII logo over a full-width transparent scrolling shell.
+      The deck automatically hides when fullscreen TUI applications enter the
+      alternate screen and restores cleanly on exit.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.dcrobin1973.Terma.desktop</launchable>
+  <url type="homepage">https://github.com/dcrobin1973/terma</url>
+  <url type="bugtracker">https://github.com/dcrobin1973/terma/issues</url>
+  <url type="vcs-browser">https://github.com/dcrobin1973/terma</url>
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-28">
+      <description>
+        <p>Initial release of Terma with Layout B live fastfetch deck, TUI auto-hide, Wayland transparency, soft-wrap reflow, and live config reload.</p>
+      </description>
+    </release>
+  </releases>
+</component>

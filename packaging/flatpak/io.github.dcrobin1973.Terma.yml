@@ -1,0 +1,38 @@
+app-id: io.github.dcrobin1973.Terma
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: terma-flatpak
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=host
+  - --talk-name=org.freedesktop.Flatpak
+modules:
+  - name: terma
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 terma /app/bin/terma
+      - install -Dm755 terma-flatpak /app/bin/terma-flatpak
+      - install -Dm755 libjpeg.so.8 /app/lib/libjpeg.so.8
+      - install -Dm644 io.github.dcrobin1973.Terma.desktop /app/share/applications/io.github.dcrobin1973.Terma.desktop
+      - install -Dm644 io.github.dcrobin1973.Terma.metainfo.xml /app/share/metainfo/io.github.dcrobin1973.Terma.metainfo.xml
+      - install -Dm644 terma-32.png /app/share/icons/hicolor/32x32/apps/io.github.dcrobin1973.Terma.png
+      - install -Dm644 terma-icon.png /app/share/icons/hicolor/256x256/apps/io.github.dcrobin1973.Terma.png
+    sources:
+      - type: file
+        path: ../../build/terma
+      - type: file
+        path: terma-flatpak
+      - type: file
+        path: /usr/lib/libjpeg.so.8
+      - type: file
+        path: io.github.dcrobin1973.Terma.desktop
+      - type: file
+        path: io.github.dcrobin1973.Terma.metainfo.xml
+      - type: file
+        path: ../../assets/terma-32.png
+      - type: file
+        path: ../../assets/terma-icon.png

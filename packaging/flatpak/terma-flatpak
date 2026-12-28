@@ -1,0 +1,72 @@
+#!/bin/sh
+set -eu
+
+export LD_LIBRARY_PATH="/app/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+has_app_id=0
+has_cmd=0
+cmd_start=0
+idx=0
+
+for arg in "$@"; do
+  idx=$((idx + 1))
+  if [ "$cmd_start" -eq 0 ]; then
+    case "$arg" in
+      --app-id=*|--class=*|--app-id|--class)
+        has_app_id=1
+        ;;
+      -e|--)
+        has_cmd=1
+        cmd_start=$idx
+        ;;
+    esac
+  fi
+done
+
+TERMA_BIN="${TERMA_EXEC:-/app/bin/terma}"
+
+# Inside Flatpak, bridge the interactive shell / -e command to the host via
+# flatpak-spawn so user shells (fish/zsh/bash) and host CLI tools work normally.
+if [ -f /.flatpak-info ] && command -v flatpak-spawn >/dev/null 2>&1; then
+  host_shell="${SHELL:-/bin/sh}"
+  if [ "$has_cmd" -eq 0 ]; then
+    if [ "$has_app_id" -eq 0 ]; then
+      exec "$TERMA_BIN" --app-id=io.github.dcrobin1973.Terma "$@" \
+        -e flatpak-spawn --host --env=TERM=xterm-256color --env=COLORTERM=truecolor --env=TERMA=1 "$host_shell"
+    else
+      exec "$TERMA_BIN" "$@" \
+        -e flatpak-spawn --host --env=TERM=xterm-256color --env=COLORTERM=truecolor --env=TERMA=1 "$host_shell"
+    fi
+  else
+    launch_split() {
+      split_at="$1"
+      shift
+      total=$#
+      cur=0
+      while [ "$cur" -lt "$total" ]; do
+        cur=$((cur + 1))
+        a="$1"
+        shift
+        if [ "$cur" -lt "$split_at" ]; then
+          set -- "$@" "$a"
+        elif [ "$cur" -eq "$split_at" ]; then
+          set -- "$@" "-e" "flatpak-spawn" "--host" "--env=TERM=xterm-256color" "--env=COLORTERM=truecolor" "--env=TERMA=1"
+        else
+          set -- "$@" "$a"
+        fi
+      done
+      if [ "$has_app_id" -eq 0 ]; then
+        exec "$TERMA_BIN" --app-id=io.github.dcrobin1973.Terma "$@"
+      else
+        exec "$TERMA_BIN" "$@"
+      fi
+    }
+    launch_split "$cmd_start" "$@"
+  fi
+fi
+
+if [ "$has_app_id" -eq 0 ]; then
+  exec "$TERMA_BIN" --app-id=io.github.dcrobin1973.Terma "$@"
+else
+  exec "$TERMA_BIN" "$@"
+fi

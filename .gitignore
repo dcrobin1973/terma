@@ -5,5 +5,6 @@
 native/zig-out/
 native/.zig-cache/
 build/
+dist/
 *.o
 *.a

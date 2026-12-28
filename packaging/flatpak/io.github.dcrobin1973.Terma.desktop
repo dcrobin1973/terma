@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Terma
+GenericName=Terminal
+Comment=Transparent terminal emulator with live fastfetch deck
+Exec=terma-flatpak
+TryExec=terma-flatpak
+Icon=io.github.dcrobin1973.Terma
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;fastfetch;
+StartupWMClass=io.github.dcrobin1973.Terma
+X-TerminalArgExec=-e
+X-TerminalArgDir=--dir=
+X-TerminalArgAppId=--app-id=
+X-TerminalArgTitle=--title=

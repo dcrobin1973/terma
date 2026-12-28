@@ -1,4 +1,4 @@
-.PHONY: native test-native test-scala test build clean
+.PHONY: native test-native test-scala test build flatpak clean
 
 native:
 	cd native && zig build
@@ -15,5 +15,8 @@ build: native
 	mkdir -p build
 	scala-cli --power package --native scala -o build/terma --force
 
+flatpak:
+	bash packaging/flatpak/build-flatpak.sh
+
 clean:
-	rm -rf native/zig-out native/.zig-cache build .scala-build scala/.scala-build
+	rm -rf native/zig-out native/.zig-cache build dist .scala-build scala/.scala-build
