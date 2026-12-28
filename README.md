@@ -73,7 +73,25 @@ Terma splits cleanly across **one flat 16-byte C ABI** ([`native/include/terma_n
 
 ## Building & Installing
 
-### Prerequisites (Linux / Wayland)
+### Download Prebuilt Release (`v0.1.0`)
+
+Prebuilt Linux `x86_64` packages are published on [GitHub Releases](https://github.com/dcrobin1973/terma/releases):
+
+**Flatpak bundle:**
+```bash
+curl -LO https://github.com/dcrobin1973/terma/releases/download/v0.1.0/terma-0.1.0-x86_64.flatpak
+flatpak install --user terma-0.1.0-x86_64.flatpak
+flatpak run io.github.dcrobin1973.Terma
+```
+
+**Native binary tarball (Linux `x86_64`):**
+```bash
+curl -LO https://github.com/dcrobin1973/terma/releases/download/v0.1.0/terma-0.1.0-linux-x86_64.tar.gz
+tar -xzf terma-0.1.0-linux-x86_64.tar.gz
+./terma-0.1.0-linux-x86_64/install.sh
+```
+
+### Prerequisites (Build from Source — Linux / Wayland)
 
 * **Zig** `0.17+`
 * **Scala CLI** `1.20+` (Scala `3.10`, Scala Native `0.5.13`) + `clang` / `llvm`

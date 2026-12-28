@@ -1,4 +1,4 @@
-.PHONY: native test-native test-scala test build flatpak clean
+.PHONY: native test-native test-scala test build flatpak release clean
 
 native:
 	cd native && zig build
@@ -17,6 +17,9 @@ build: native
 
 flatpak:
 	bash packaging/flatpak/build-flatpak.sh
+
+release:
+	bash packaging/release/build-release.sh $(VERSION)
 
 clean:
 	rm -rf native/zig-out native/.zig-cache build dist .scala-build scala/.scala-build
