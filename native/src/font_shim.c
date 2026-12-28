@@ -669,7 +669,14 @@ int terma_font_gl_has_context(void) {
 }
 
 uint32_t terma_font_gl_create_atlas(uint32_t size, const uint8_t *pixels) {
-    if (size == 0 || SDL_GL_GetCurrentContext() == NULL) return 0u;
+    if (size == 0 || !pixels || SDL_GL_GetCurrentContext() == NULL) return 0u;
+    if (size > (uint32_t)INT_MAX) return 0u;
+
+    GLint max_tex_size = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_tex_size);
+    if (max_tex_size <= 0 || size > (uint32_t)max_tex_size) return 0u;
+
+    for (int i = 0; i < 64 && glGetError() != GL_NO_ERROR; i++) {}
 
     GLuint tex = 0;
     glGenTextures(1, &tex);
@@ -700,10 +707,16 @@ uint32_t terma_font_gl_create_atlas(uint32_t size, const uint8_t *pixels) {
         GL_UNSIGNED_BYTE,
         pixels
     );
+    GLenum err = glGetError();
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_len);
     glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+
+    if (err != GL_NO_ERROR) {
+        glDeleteTextures(1, &tex);
+        return 0u;
+    }
     return (uint32_t)tex;
 }
 

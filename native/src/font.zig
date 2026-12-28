@@ -106,12 +106,20 @@ pub const CellMetrics = struct {
     baseline: i32,
 };
 
+/// Placement formula for renderers:
+///   draw_x = @as(f32, @floatFromInt(col_start)) * @as(f32, @floatFromInt(cell_w)) + pen_x_offset + @as(f32, @floatFromInt(x_offset)) + @as(f32, @floatFromInt(entry.bearing_x))
+///   draw_y = row_top + @as(f32, @floatFromInt(baseline - entry.bearing_y - y_offset))
+/// For multi-glyph clusters emitted by HarfBuzz (same `cluster` value), `pen_x_offset`
+/// accumulates prior glyphs' `x_advance` within the cluster and resets when `cluster` advances.
+/// `col_span` carries the cluster's logical cell span on the first glyph of the cluster and `0`
+/// on subsequent glyphs sharing that same cluster.
 pub const ShapedGlyph = struct {
     face_idx: u16,
     glyph_id: u32,
     codepoint: u32,
     col_start: u32,
     col_span: u16,
+    pen_x_offset: f32,
     x_offset: i16,
     y_offset: i16,
     x_advance: i16,
@@ -449,7 +457,7 @@ fn drawDashedH(buf: []u8, cw: u32, ch: u32, weight: Weight, dashes: u32) void {
     var i: u32 = 0;
     while (i < dashes) : (i += 1) {
         const x0 = (i * cw) / dashes;
-        const x1 = @min(cw, x0 + @max(@as(u32, 1), (cw / dashes) - seg_w));
+        const x1 = @min(cw, x0 + @max(@as(u32, 1), (cw / dashes) -| seg_w));
         fillRect(buf, cw, ch, x0, s.a0, x1, s.a1, 255);
     }
 }
@@ -463,7 +471,7 @@ fn drawDashedV(buf: []u8, cw: u32, ch: u32, weight: Weight, dashes: u32) void {
     var i: u32 = 0;
     while (i < dashes) : (i += 1) {
         const y0 = (i * ch) / dashes;
-        const y1 = @min(ch, y0 + @max(@as(u32, 1), (ch / dashes) - seg_h));
+        const y1 = @min(ch, y0 + @max(@as(u32, 1), (ch / dashes) -| seg_h));
         fillRect(buf, cw, ch, s.a0, y0, s.a1, y1, 255);
     }
 }
@@ -791,6 +799,54 @@ pub const FontEngine = struct {
         return resolved;
     }
 
+    fn emitShapedClusterSlice(
+        alloc: std.mem.Allocator,
+        face_idx: u16,
+        run_start_col: u32,
+        run_flags: u32,
+        cps: []const u32,
+        hb_glyphs: []const shim.HbGlyphOut,
+        out_glyphs: *std.ArrayList(ShapedGlyph),
+    ) FontError!void {
+        if (cps.len == 0 or hb_glyphs.len == 0) return;
+
+        const max_cluster: u32 = @intCast(cps.len - 1);
+        const cps_len_u32: u32 = @intCast(cps.len);
+
+        var start: usize = 0;
+        while (start < hb_glyphs.len) {
+            const cluster = @min(hb_glyphs[start].cluster, max_cluster);
+            var end: usize = start + 1;
+            while (end < hb_glyphs.len and @min(hb_glyphs[end].cluster, max_cluster) == cluster) : (end += 1) {}
+
+            const next_cluster: u32 = if (end < hb_glyphs.len) blk: {
+                const candidate = @min(hb_glyphs[end].cluster, max_cluster);
+                break :blk if (candidate > cluster) candidate else cluster + 1;
+            } else cps_len_u32;
+
+            const group_span: u16 = @intCast(@max(@as(u32, 1), next_cluster -| cluster));
+            var pen_x: f32 = 0.0;
+            var k: usize = start;
+            while (k < end) : (k += 1) {
+                const g = hb_glyphs[k];
+                try out_glyphs.append(alloc, .{
+                    .face_idx = face_idx,
+                    .glyph_id = g.glyph_id,
+                    .codepoint = cps[cluster],
+                    .col_start = run_start_col + cluster,
+                    .col_span = if (k == start) group_span else 0,
+                    .pen_x_offset = pen_x,
+                    .x_offset = g.x_offset,
+                    .y_offset = g.y_offset,
+                    .x_advance = g.x_advance,
+                    .flags = run_flags,
+                });
+                pen_x += @as(f32, @floatFromInt(g.x_advance));
+            }
+            start = end;
+        }
+    }
+
     fn shapeContiguousRun(
         self: *FontEngine,
         face_idx: u16,
@@ -824,27 +880,15 @@ pub const FontEngine = struct {
             if (rc != shim.ok) return error.GlyphLoadFailed;
 
             const out_slice = self.hb_out_buf.items.ptr[0..needed];
-            for (out_slice, 0..) |g, idx| {
-                const cluster = @min(g.cluster, @as(u32, @intCast(cps.len - 1)));
-                const next_cluster: u32 = if (idx + 1 < out_slice.len and out_slice[idx + 1].cluster > cluster)
-                    @min(out_slice[idx + 1].cluster, @as(u32, @intCast(cps.len)))
-                else if (idx + 1 == out_slice.len)
-                    @intCast(cps.len)
-                else
-                    cluster + 1;
-                const span: u16 = @intCast(@max(@as(u32, 1), next_cluster -| cluster));
-                try out_glyphs.append(self.allocator, .{
-                    .face_idx = face_idx,
-                    .glyph_id = g.glyph_id,
-                    .codepoint = cps[cluster],
-                    .col_start = run_start_col + cluster,
-                    .col_span = span,
-                    .x_offset = g.x_offset,
-                    .y_offset = g.y_offset,
-                    .x_advance = g.x_advance,
-                    .flags = run_flags,
-                });
-            }
+            try emitShapedClusterSlice(
+                self.allocator,
+                face_idx,
+                run_start_col,
+                run_flags,
+                cps,
+                out_slice,
+                out_glyphs,
+            );
             return;
         }
     }
@@ -882,6 +926,7 @@ pub const FontEngine = struct {
                     .codepoint = cp,
                     .col_start = @intCast(i),
                     .col_span = 1,
+                    .pen_x_offset = 0.0,
                     .x_offset = 0,
                     .y_offset = 0,
                     .x_advance = cell_w_i16,
@@ -902,6 +947,7 @@ pub const FontEngine = struct {
                     .codepoint = cp,
                     .col_start = @intCast(i),
                     .col_span = span,
+                    .pen_x_offset = 0.0,
                     .x_offset = 0,
                     .y_offset = 0,
                     .x_advance = if (is_wide) wide_w_i16 else cell_w_i16,
@@ -941,6 +987,7 @@ pub const FontEngine = struct {
                     .codepoint = cp,
                     .col_start = @intCast(run_start),
                     .col_span = 1,
+                    .pen_x_offset = 0.0,
                     .x_offset = 0,
                     .y_offset = 0,
                     .x_advance = cell_w_i16,
@@ -1010,11 +1057,14 @@ pub const FontEngine = struct {
             self.packer.height = new_size;
             self.atlas_generation +%= 1;
 
-            if (self.gl_tex_id != 0 and shim.terma_font_gl_has_context() != 0) {
-                const new_tex = shim.terma_font_gl_create_atlas(self.atlas_size, self.atlas_pixels.ptr);
-                if (new_tex != 0) {
+            if (self.gl_tex_id != 0) {
+                if (shim.terma_font_gl_has_context() != 0) {
+                    const new_tex = shim.terma_font_gl_create_atlas(self.atlas_size, self.atlas_pixels.ptr);
                     shim.terma_font_gl_delete_atlas(self.gl_tex_id);
+                    // On failure new_tex is 0, so atlasTextureId() lazily rebuilds instead of keeping a stale size.
                     self.gl_tex_id = new_tex;
+                } else {
+                    self.gl_tex_id = 0;
                 }
             }
 
@@ -1029,11 +1079,19 @@ pub const FontEngine = struct {
         self.packer.reset();
         self.atlas_generation +%= 1;
 
-        if (self.gl_tex_id != 0 and shim.terma_font_gl_has_context() != 0) {
-            const new_tex = shim.terma_font_gl_create_atlas(self.atlas_size, self.atlas_pixels.ptr);
-            if (new_tex != 0) {
-                shim.terma_font_gl_delete_atlas(self.gl_tex_id);
-                self.gl_tex_id = new_tex;
+        if (self.gl_tex_id != 0) {
+            if (shim.terma_font_gl_has_context() != 0) {
+                // Reuse existing texture storage in place to avoid transient double VRAM allocation.
+                shim.terma_font_gl_upload_subimage(
+                    self.gl_tex_id,
+                    0,
+                    0,
+                    self.atlas_size,
+                    self.atlas_size,
+                    self.atlas_pixels.ptr,
+                );
+            } else {
+                self.gl_tex_id = 0;
             }
         }
 
@@ -1468,4 +1526,46 @@ test "FontEngine reload rebuilds cleanly and preserves existing state on failure
     try std.testing.expectEqual(@as(usize, 2), glyphs.items.len);
     const entry = try engine.ensureGlyph(glyphs.items[0].face_idx, glyphs.items[0].glyph_id, 'O');
     try std.testing.expect(entry.width > 0 and entry.height > 0);
+}
+
+test "Same-cluster multi-glyph HarfBuzz output accumulates pen_x_offset and resets on next cluster" {
+    const alloc = std.testing.allocator;
+    var out: std.ArrayList(ShapedGlyph) = .empty;
+    defer out.deinit(alloc);
+
+    const cps = [_]u32{ '-', '>', 'x' };
+    const hb_glyphs = [_]shim.HbGlyphOut{
+        .{ .glyph_id = 100, .cluster = 0, .x_offset = 0, .y_offset = 0, .x_advance = 9 },
+        .{ .glyph_id = 200, .cluster = 0, .x_offset = -1, .y_offset = 2, .x_advance = 11 },
+        .{ .glyph_id = 300, .cluster = 2, .x_offset = 0, .y_offset = 0, .x_advance = 9 },
+    };
+
+    try FontEngine.emitShapedClusterSlice(alloc, 0, 4, abi.TERMA_FLAG_BOLD, &cps, &hb_glyphs, &out);
+    try std.testing.expectEqual(@as(usize, 3), out.items.len);
+
+    // First glyph in cluster 0 claims the 2-column span starting at col 4 with pen_x_offset = 0.
+    try std.testing.expectEqual(@as(u32, 4), out.items[0].col_start);
+    try std.testing.expectEqual(@as(u16, 2), out.items[0].col_span);
+    try std.testing.expectEqual(@as(f32, 0.0), out.items[0].pen_x_offset);
+
+    // Second glyph sharing cluster 0 advances by first glyph's x_advance (9.0) and sets col_span = 0.
+    try std.testing.expectEqual(@as(u32, 4), out.items[1].col_start);
+    try std.testing.expectEqual(@as(u16, 0), out.items[1].col_span);
+    try std.testing.expectEqual(@as(f32, 9.0), out.items[1].pen_x_offset);
+    try std.testing.expectEqual(@as(i16, -1), out.items[1].x_offset);
+    try std.testing.expectEqual(@as(i16, 2), out.items[1].y_offset);
+
+    // Next cluster resets pen_x_offset back to 0 and computes col_start = 4 + 2 = 6.
+    try std.testing.expectEqual(@as(u32, 6), out.items[2].col_start);
+    try std.testing.expectEqual(@as(u16, 1), out.items[2].col_span);
+    try std.testing.expectEqual(@as(f32, 0.0), out.items[2].pen_x_offset);
+}
+
+test "Dashed box-drawing does not underflow on tiny 2x2 and 1x1 cells" {
+    var buf: [4]u8 = undefined;
+    const dashed_cps = [_]u32{ 0x2504, 0x2505, 0x2506, 0x2507, 0x2508, 0x2509, 0x250A, 0x250B, 0x254C, 0x254D, 0x254E, 0x254F };
+    for (dashed_cps) |cp| {
+        try std.testing.expect(rasterizeBoxDrawing(cp, 2, 2, buf[0..4]));
+        try std.testing.expect(rasterizeBoxDrawing(cp, 1, 1, buf[0..1]));
+    }
 }
