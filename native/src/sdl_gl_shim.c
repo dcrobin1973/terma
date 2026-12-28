@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -120,6 +121,16 @@ static void terma_translate_sdl_event(
     }
 }
 
+static char g_terma_app_id[256] = "terma";
+
+void terma_sdl_set_app_id(const char *app_id) {
+    if (!app_id || app_id[0] == '\0') {
+        snprintf(g_terma_app_id, sizeof(g_terma_app_id), "%s", "terma");
+        return;
+    }
+    snprintf(g_terma_app_id, sizeof(g_terma_app_id), "%s", app_id);
+}
+
 static int terma_try_init_driver(
     const char *driver,
     int32_t win_w,
@@ -127,6 +138,7 @@ static int terma_try_init_driver(
     SDL_Window **out_win,
     SDL_GLContext *out_ctx
 ) {
+    SDL_SetHint(SDL_HINT_APP_ID, g_terma_app_id);
     if (driver != NULL) {
         SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, driver, SDL_HINT_OVERRIDE);
     } else {

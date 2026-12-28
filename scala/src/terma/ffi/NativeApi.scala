@@ -111,6 +111,7 @@ object NativeApi:
   def terma_abi_version(): CInt = extern
   def terma_cell_sizeof(): CInt = extern
 
+  def terma_set_app_id(app_id: CString): Unit = extern
   def terma_init(
       font_family: CString,
       font_size: CFloat,
@@ -122,6 +123,12 @@ object NativeApi:
 
   def terma_pty_spawn(
       shell: CString,
+      cols: CUnsignedShort,
+      rows: CUnsignedShort
+  ): CInt = extern
+  def terma_pty_spawn_argv(
+      argv: Ptr[CString],
+      argc: CInt,
       cols: CUnsignedShort,
       rows: CUnsignedShort
   ): CInt = extern

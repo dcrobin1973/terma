@@ -237,6 +237,29 @@ pub fn spawnActive(shell: ?[*:0]const u8, cols: u16, rows: u16) i32 {
     };
 }
 
+pub fn spawnActiveArgv(argv: ?[*]const ?[*:0]const u8, argc: i32, cols: u16, rows: u16) i32 {
+    closeActive();
+    const raw = argv orelse return -@as(i32, @intFromEnum(std.c.E.INVAL));
+    if (argc <= 0) return -@as(i32, @intFromEnum(std.c.E.INVAL));
+    const count: usize = @intCast(argc);
+    if (count - 1 > max_args) return -@as(i32, @intFromEnum(std.c.E.@"2BIG"));
+    const prog = raw[0] orelse return -@as(i32, @intFromEnum(std.c.E.INVAL));
+    if (prog[0] == 0) return -@as(i32, @intFromEnum(std.c.E.INVAL));
+
+    var args_buf: [max_args][*:0]const u8 = undefined;
+    var i: usize = 1;
+    while (i < count) : (i += 1) {
+        args_buf[i - 1] = raw[i] orelse "";
+    }
+    return switch (Pty.spawnRaw(prog, args_buf[0 .. count - 1], cols, rows)) {
+        .ok => |p| {
+            active = p;
+            return 0;
+        },
+        .err => |e| -@as(i32, e),
+    };
+}
+
 pub fn readActive(buf: ?[*]u8, cap: usize) isize {
     if (active) |*p| {
         const ptr = buf orelse return -1;

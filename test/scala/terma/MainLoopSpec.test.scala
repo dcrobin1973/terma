@@ -224,3 +224,22 @@ class MainLoopSpec extends munit.FunSuite:
     assertEquals(MainLoopHelpers.sdlButtonMaskToXterm(1), 0)
     assertEquals(MainLoopHelpers.sdlButtonMaskToXterm(2), 1)
     assertEquals(MainLoopHelpers.sdlButtonMaskToXterm(4), 2)
+
+  test("parseCliArgs supports --dir, --app-id, --title, and -e / -- command execution"):
+    val omarchyTui = MainLoopHelpers.parseCliArgs(
+      Array("--dir=/tmp/work", "--app-id=org.omarchy.btop", "--title=btop", "-e", "sh", "-c", "exec btop")
+    )
+    assertEquals(omarchyTui.dir, Some("/tmp/work"))
+    assertEquals(omarchyTui.appId, Some("org.omarchy.btop"))
+    assertEquals(omarchyTui.title, Some("btop"))
+    assertEquals(omarchyTui.command, IndexedSeq("sh", "-c", "exec btop"))
+
+    val spaced = MainLoopHelpers.parseCliArgs(
+      Array("--dir", "/var/log", "--class", "TUI.float", "--", "lazygit", "-p", "/repo")
+    )
+    assertEquals(spaced.dir, Some("/var/log"))
+    assertEquals(spaced.appId, Some("TUI.float"))
+    assertEquals(spaced.command, IndexedSeq("lazygit", "-p", "/repo"))
+
+    val empty = MainLoopHelpers.parseCliArgs(Array.empty)
+    assertEquals(empty, MainLoopHelpers.CliOptions())

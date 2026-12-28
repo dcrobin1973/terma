@@ -54,6 +54,12 @@ fn initInner(
     active_renderer = rend;
 }
 
+extern fn terma_sdl_set_app_id(app_id: ?[*:0]const u8) void;
+
+export fn terma_set_app_id(app_id: ?[*:0]const u8) callconv(.c) void {
+    terma_sdl_set_app_id(app_id);
+}
+
 export fn terma_init(
     font_family: ?[*:0]const u8,
     font_size: f32,
@@ -92,6 +98,24 @@ export fn terma_pty_spawn(
         w.setPtyFd(null);
     }
     const rc = pty.spawnActive(shell, cols, rows);
+    if (rc == 0) {
+        if (active_window) |*w| {
+            w.setPtyFd(pty.masterFd());
+        }
+    }
+    return rc;
+}
+
+export fn terma_pty_spawn_argv(
+    argv: ?[*]const ?[*:0]const u8,
+    argc: i32,
+    cols: u16,
+    rows: u16,
+) callconv(.c) i32 {
+    if (active_window) |*w| {
+        w.setPtyFd(null);
+    }
+    const rc = pty.spawnActiveArgv(argv, argc, cols, rows);
     if (rc == 0) {
         if (active_window) |*w| {
             w.setPtyFd(pty.masterFd());

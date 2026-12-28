@@ -127,11 +127,13 @@ int32_t terma_abi_version(void);
 int32_t terma_cell_sizeof(void);
 
 /* Lifecycle */
+void terma_set_app_id(const char* app_id);
 int32_t terma_init(const char* font_family, float font_size, uint8_t ligatures, int32_t win_w, int32_t win_h);
 void terma_shutdown(void);
 
 /* PTY */
 int32_t terma_pty_spawn(const char* shell, uint16_t cols, uint16_t rows);
+int32_t terma_pty_spawn_argv(const char* const* argv, int32_t argc, uint16_t cols, uint16_t rows);
 intptr_t terma_pty_read(uint8_t* buf, size_t cap);
 intptr_t terma_pty_write(const uint8_t* buf, size_t len);
 int32_t terma_pty_resize(uint16_t cols, uint16_t rows, uint16_t px_w, uint16_t px_h);

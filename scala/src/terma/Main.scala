@@ -2,6 +2,7 @@ package terma
 
 import java.nio.charset.StandardCharsets
 import scala.scalanative.libc.{stdlib, string}
+import scala.scalanative.posix.unistd
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 import terma.config.{Config, LogoMode, Theme}
@@ -311,6 +312,66 @@ object MainLoopHelpers:
     else if (buttonMask & 0x04) != 0 then 2
     else 3
 
+  final case class CliOptions(
+      dir: Option[String] = None,
+      appId: Option[String] = None,
+      title: Option[String] = None,
+      command: IndexedSeq[String] = IndexedSeq.empty
+  )
+
+  def parseCliArgs(args: Array[String]): CliOptions =
+    var dir: Option[String] = None
+    var appId: Option[String] = None
+    var title: Option[String] = None
+    val cmd = IndexedSeq.newBuilder[String]
+    var i = 0
+    while i < args.length do
+      val a = args(i)
+      if a == "-e" || a == "--" then
+        var j = i + 1
+        while j < args.length do
+          cmd += args(j)
+          j += 1
+        i = args.length
+      else if a.startsWith("--dir=") then
+        dir = Some(a.substring("--dir=".length))
+        i += 1
+      else if a.startsWith("--working-directory=") then
+        dir = Some(a.substring("--working-directory=".length))
+        i += 1
+      else if (a == "--dir" || a == "--working-directory") && i + 1 < args.length then
+        dir = Some(args(i + 1))
+        i += 2
+      else if a.startsWith("--app-id=") then
+        appId = Some(a.substring("--app-id=".length))
+        i += 1
+      else if a.startsWith("--class=") then
+        appId = Some(a.substring("--class=".length))
+        i += 1
+      else if (a == "--app-id" || a == "--class") && i + 1 < args.length then
+        appId = Some(args(i + 1))
+        i += 2
+      else if a.startsWith("--title=") then
+        title = Some(a.substring("--title=".length))
+        i += 1
+      else if (a == "--title" || a == "-T") && i + 1 < args.length then
+        title = Some(args(i + 1))
+        i += 2
+      else if !a.startsWith("-") then
+        var j = i
+        while j < args.length do
+          cmd += args(j)
+          j += 1
+        i = args.length
+      else
+        i += 1
+    CliOptions(
+      dir = dir.filter(_.nonEmpty),
+      appId = appId.filter(_.nonEmpty),
+      title = title.filter(_.nonEmpty),
+      command = cmd.result()
+    )
+
   def sanitizeCString(raw: String): String =
     if raw == null then ""
     else if raw.indexOf('\u0000') < 0 then raw
@@ -350,16 +411,32 @@ object Main:
         capacityCells = 0
 
   def main(args: Array[String]): Unit =
-    val code = run()
+    val cli = MainLoopHelpers.parseCliArgs(args)
+    val code = run(cli)
     if code != 0 then sys.exit(code)
 
-  private def run(): Int =
+  private def run(cli: MainLoopHelpers.CliOptions): Int =
     val configPath = Config.defaultPath
     val homeDir = sys.env.getOrElse("HOME", "")
     var config = Config.loadOrDefault(configPath)
     var theme = config.resolvedTheme
     var shortcutRouter = config.keybinds.toShortcutRouter
     var activeFontSize = config.font.size
+
+    cli.dir.foreach { rawDir =>
+      val targetDir = MainLoopHelpers.expandHome(MainLoopHelpers.sanitizeCString(rawDir), homeDir)
+      if targetDir.nonEmpty then
+        Zone {
+          val rc = unistd.chdir(toCString(targetDir))
+          if rc != 0 then
+            System.err.println(s"[terma] Warning: failed to chdir to '$targetDir'")
+        }
+    }
+
+    val effectiveAppId = MainLoopHelpers.sanitizeCString(cli.appId.getOrElse("terma"))
+    Zone {
+      NativeApi.terma_set_app_id(toCString(effectiveAppId))
+    }
 
     val initRc = Zone {
       NativeApi.terma_init(
@@ -373,6 +450,13 @@ object Main:
     if initRc != 0 then
       System.err.println(s"[terma] Error: failed to initialize native window/font/renderer (code $initRc)")
       return 1
+
+    cli.title.foreach { rawTitle =>
+      val safeTitle = MainLoopHelpers.sanitizeCString(rawTitle)
+      Zone {
+        NativeApi.terma_set_window_title(toCString(safeTitle))
+      }
+    }
 
     NativeApi.terma_set_padding(config.window.paddingX, config.window.paddingY)
 
@@ -886,12 +970,25 @@ object Main:
           emulator.screen.scrollViewport(dy * MainLoopHelpers.WheelScrollLines)
           shellDirty = true
 
-      val shellPath = config.terminal.resolvedShell
-      val spawnRc = Zone {
-        NativeApi.terma_pty_spawn(toCString(shellPath), clampU16(cols), clampU16(shellRows))
-      }
+      val spawnRc =
+        if cli.command.nonEmpty then
+          Zone {
+            val argc = cli.command.length
+            val argvPtr = alloc[CString](argc)
+            var idx = 0
+            while idx < argc do
+              argvPtr(idx) = toCString(MainLoopHelpers.sanitizeCString(cli.command(idx)))
+              idx += 1
+            NativeApi.terma_pty_spawn_argv(argvPtr, argc, clampU16(cols), clampU16(shellRows))
+          }
+        else
+          val shellPath = config.terminal.resolvedShell
+          Zone {
+            NativeApi.terma_pty_spawn(toCString(shellPath), clampU16(cols), clampU16(shellRows))
+          }
       if spawnRc != 0 then
-        System.err.println(s"[terma] Error: failed to spawn shell '$shellPath' (code $spawnRc)")
+        val desc = if cli.command.nonEmpty then cli.command.head else config.terminal.resolvedShell
+        System.err.println(s"[terma] Error: failed to spawn '$desc' (code $spawnRc)")
         return 1
       ptySpawned = true
       NativeApi.terma_pty_resize(
