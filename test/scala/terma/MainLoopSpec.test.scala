@@ -1,17 +1,123 @@
 package terma
 
+import java.nio.charset.StandardCharsets
+import terma.config.LogoMode
 import terma.grid.{GridPoint, ScreenBuffer}
 import terma.input.{KeyMod, SdlKey}
 
 class MainLoopSpec extends munit.FunSuite:
 
-  test("computeWaitTimeoutMs bounds wait by both ?2026h deadline and telemetry tick"):
+  test("computeWaitTimeoutMs bounds wait by ?2026h, telemetry tick, hidden deck, and pending IO"):
     assertEquals(MainLoopHelpers.computeWaitTimeoutMs(0, 1000L), 1000)
     assertEquals(MainLoopHelpers.computeWaitTimeoutMs(0, 0L), 0)
     assertEquals(MainLoopHelpers.computeWaitTimeoutMs(0, -50L), 0)
     assertEquals(MainLoopHelpers.computeWaitTimeoutMs(45, 950L), 45)
     assertEquals(MainLoopHelpers.computeWaitTimeoutMs(80, 20L), 20)
     assertEquals(MainLoopHelpers.computeWaitTimeoutMs(0, Long.MaxValue), Int.MaxValue)
+    // Hidden deck blocks indefinitely (-1) when neither sync deadline nor pending IO needs waking.
+    assertEquals(MainLoopHelpers.computeWaitTimeoutMs(0, 0L, deckVisible = false), -1)
+    assertEquals(MainLoopHelpers.computeWaitTimeoutMs(0, 500L, deckVisible = false), -1)
+    assertEquals(MainLoopHelpers.computeWaitTimeoutMs(45, 500L, deckVisible = false), 45)
+    assertEquals(MainLoopHelpers.computeWaitTimeoutMs(0, 500L, deckVisible = false, hasPendingWrites = true), 1)
+    assertEquals(MainLoopHelpers.computeWaitTimeoutMs(80, 500L, deckVisible = true, hasPendingWrites = true), 1)
+    assertEquals(MainLoopHelpers.computeWaitTimeoutMs(0, 0L, deckVisible = true, hasPendingWrites = true), 0)
+    assertEquals(MainLoopHelpers.computeWaitTimeoutMs(45, 500L, deckVisible = false, hasPendingPtyRead = true), 0)
+
+  test("PtyWriteQueue preserves FIFO order across EAGAIN, partial writes, large pastes, and errors"):
+    val q = new PtyWriteQueue(initialCapacity = 64)
+    val sent = new java.io.ByteArrayOutputStream()
+    var maxPerCall = 0
+    var eagainBudget = 0
+
+    val writer: (Array[Byte], Int, Int) => Long = (buf, off, len) =>
+      if eagainBudget > 0 then
+        eagainBudget -= 1
+        0L
+      else
+        val n = math.min(len, maxPerCall)
+        sent.write(buf, off, n)
+        n.toLong
+
+    // Partial write followed by EAGAIN preserves exact payload including bracketed paste terminator.
+    val paste = ("\u001b[200~" + ("x" * 200) + "\u001b[201~").getBytes(StandardCharsets.UTF_8)
+    maxPerCall = 16
+    eagainBudget = 1
+    assertEquals(q.writeOrEnqueue(paste, 0, paste.length, writer), true)
+    assertEquals(q.pendingBytes, paste.length)
+
+    // Subsequent writes while queued stay strictly ordered behind buffered paste bytes.
+    val followUp = "NEXT".getBytes(StandardCharsets.UTF_8)
+    eagainBudget = 1
+    assertEquals(q.writeOrEnqueue(followUp, 0, followUp.length, writer), true)
+    assertEquals(q.pendingBytes, paste.length + followUp.length)
+
+    // Partial flush drains chunk by chunk without losing a single byte.
+    maxPerCall = 37
+    var guard = 0
+    while q.nonEmpty && guard < 100 do
+      assertEquals(q.flush(writer), true)
+      guard += 1
+    assertEquals(q.isEmpty, true)
+    assertEquals(
+      new String(sent.toByteArray, StandardCharsets.UTF_8),
+      new String(paste ++ followUp, StandardCharsets.UTF_8)
+    )
+
+    // Fast path writes directly when queue is empty and buffer fits.
+    sent.reset()
+    val fast = "abc".getBytes(StandardCharsets.UTF_8)
+    maxPerCall = 64
+    assertEquals(q.writeOrEnqueue(fast, 0, fast.length, writer), true)
+    assertEquals(q.isEmpty, true)
+    assertEquals(new String(sent.toByteArray, StandardCharsets.UTF_8), "abc")
+
+    // Hard write error (< 0) clears queued bytes and returns false.
+    q.enqueue(followUp)
+    assertEquals(q.nonEmpty, true)
+    val failing: (Array[Byte], Int, Int) => Long = (_, _, _) => -1L
+    assertEquals(q.flush(failing), false)
+    assertEquals(q.isEmpty, true)
+
+  test("resolveLogoReload keeps working texture and rolls back path on failure, unloads only on swap/exit"):
+    // 1. No change -> preserve current tex, unload nothing.
+    val unchanged = MainLoopHelpers.resolveLogoReload(
+      LogoMode.Image, "/ok.png", currentTexId = 7,
+      LogoMode.Image, "/ok.png", logoChanged = false,
+      loadImage = _ => fail("should not call loadImage")
+    )
+    assertEquals(unchanged, LogoReloadOutcome(LogoMode.Image, "/ok.png", logoTexId = 7, texToUnload = 0, rolledBack = false))
+
+    // 2. Bad replacement image while working texId=7 is active -> keep old texId and rollback mode/path.
+    val failedSwap = MainLoopHelpers.resolveLogoReload(
+      LogoMode.Image, "/ok.png", currentTexId = 7,
+      LogoMode.Image, "/broken.png", logoChanged = true,
+      loadImage = _ => 0
+    )
+    assertEquals(failedSwap, LogoReloadOutcome(LogoMode.Image, "/ok.png", logoTexId = 7, texToUnload = 0, rolledBack = true))
+
+    // 3. After user fixes /broken.png, retry succeeds -> swap to new texId=12 and unload old texId=7.
+    val goodSwap = MainLoopHelpers.resolveLogoReload(
+      failedSwap.logoMode, failedSwap.logoPath, failedSwap.logoTexId,
+      LogoMode.Image, "/broken.png", logoChanged = true,
+      loadImage = _ => 12
+    )
+    assertEquals(goodSwap, LogoReloadOutcome(LogoMode.Image, "/broken.png", logoTexId = 12, texToUnload = 7, rolledBack = false))
+
+    // 4. Switching away from Image to Ascii -> unload active texId=12.
+    val toAscii = MainLoopHelpers.resolveLogoReload(
+      LogoMode.Image, "/broken.png", currentTexId = 12,
+      LogoMode.Ascii, "", logoChanged = true,
+      loadImage = _ => fail("should not call loadImage")
+    )
+    assertEquals(toAscii, LogoReloadOutcome(LogoMode.Ascii, "", logoTexId = 0, texToUnload = 12, rolledBack = false))
+
+    // 5. Failing initial image when no previous texture exists -> texId=0, unload nothing.
+    val failedFromAscii = MainLoopHelpers.resolveLogoReload(
+      LogoMode.Ascii, "", currentTexId = 0,
+      LogoMode.Image, "/missing.png", logoChanged = true,
+      loadImage = _ => 0
+    )
+    assertEquals(failedFromAscii, LogoReloadOutcome(LogoMode.Image, "/missing.png", logoTexId = 0, texToUnload = 0, rolledBack = false))
 
   test("pixelToShellCell ignores clicks in top deck and matches renderer origin (0, deckHeightPx)"):
     // Click inside deck or divider (y < 101) is ignored.

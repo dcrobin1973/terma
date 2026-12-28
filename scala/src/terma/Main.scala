@@ -11,6 +11,110 @@ import terma.grid.{GridPoint, ScreenBuffer}
 import terma.input.{KeyEncoder, KeyMod, SdlKey, Selection, ShortcutAction, ShortcutRouter}
 import terma.vt.{MouseMode, TerminalCallbacks, TerminalEmulator}
 
+/** Non-blocking FIFO outgoing byte queue for PTY writes so `EAGAIN` / partial writes never drop data. */
+final class PtyWriteQueue(initialCapacity: Int = 4096):
+  private var buf: Array[Byte] = new Array[Byte](math.max(64, initialCapacity))
+  private var head: Int = 0
+  private var tail: Int = 0
+
+  def isEmpty: Boolean = head >= tail
+
+  def nonEmpty: Boolean = head < tail
+
+  def pendingBytes: Int = tail - head
+
+  def clear(): Unit =
+    head = 0
+    tail = 0
+
+  def enqueue(bytes: Array[Byte], offset: Int = 0, len: Int = -1): Unit =
+    if bytes == null || bytes.isEmpty then return
+    val safeOffset = math.max(0, math.min(offset, bytes.length))
+    val requestedLen = if len < 0 then bytes.length - safeOffset else len
+    val safeLen = math.max(0, math.min(requestedLen, bytes.length - safeOffset))
+    if safeLen == 0 then return
+
+    ensureSpace(safeLen)
+    System.arraycopy(bytes, safeOffset, buf, tail, safeLen)
+    tail += safeLen
+
+  /** Writes bytes directly when queue is empty (zero copy fast path); queues unwritten tail on partial/`EAGAIN`.
+    *
+    * Returns `false` only on a hard write error (`writer < 0`).
+    */
+  def writeOrEnqueue(
+      bytes: Array[Byte],
+      offset: Int,
+      len: Int,
+      writer: (Array[Byte], Int, Int) => Long
+  ): Boolean =
+    if bytes == null || bytes.isEmpty then return true
+    val safeOffset = math.max(0, math.min(offset, bytes.length))
+    val safeLen = math.max(0, math.min(len, bytes.length - safeOffset))
+    if safeLen == 0 then return true
+
+    if isEmpty then
+      var pos = safeOffset
+      val end = safeOffset + safeLen
+      while pos < end do
+        val written = writer(bytes, pos, end - pos)
+        if written > 0L then
+          pos += math.min(end - pos, written.toInt)
+        else if written == 0L then
+          enqueue(bytes, pos, end - pos)
+          return true
+        else
+          clear()
+          return false
+      true
+    else
+      enqueue(bytes, safeOffset, safeLen)
+      flush(writer)
+
+  /** Flushes queued bytes through `writer` until empty, `EAGAIN` (`0`), or hard error (`< 0`).
+    *
+    * Returns `false` (and clears the queue) only when `writer` returns `< 0`.
+    */
+  def flush(writer: (Array[Byte], Int, Int) => Long): Boolean =
+    while head < tail do
+      val written = writer(buf, head, tail - head)
+      if written > 0L then
+        head += math.min(tail - head, written.toInt)
+      else if written == 0L then
+        return true
+      else
+        clear()
+        return false
+    clear()
+    true
+
+  private def ensureSpace(incoming: Int): Unit =
+    val used = tail - head
+    if buf.length - tail >= incoming then return
+    if buf.length - used >= incoming then
+      if used > 0 then System.arraycopy(buf, head, buf, 0, used)
+      head = 0
+      tail = used
+      return
+    var nextCap = buf.length
+    val needed = used + incoming
+    while nextCap < needed do
+      nextCap = if nextCap > (Int.MaxValue / 2) then needed else nextCap * 2
+    val grown = new Array[Byte](nextCap)
+    if used > 0 then System.arraycopy(buf, head, grown, 0, used)
+    buf = grown
+    head = 0
+    tail = used
+
+/** Result of resolving a live-reload logo change without discarding a working texture on error. */
+final case class LogoReloadOutcome(
+    logoMode: LogoMode,
+    logoPath: String,
+    logoTexId: Int,
+    texToUnload: Int,
+    rolledBack: Boolean
+)
+
 /** Pure host/loop helpers extracted from [[Main]] for headless unit testing. */
 object MainLoopHelpers:
   val DefaultWinW: Int = 1280
@@ -20,14 +124,56 @@ object MainLoopHelpers:
   val WheelScrollLines: Int = 3
   val FontZoomStep: Float = 1.0f
 
-  /** Computes `terma_wait_events` timeout bounded by both `?2026h` deadline and next telemetry tick. */
-  def computeWaitTimeoutMs(syncRemainingMs: Int, telemetryRemainingMs: Long): Int =
-    val telClamped =
-      if telemetryRemainingMs <= 0L then 0L
-      else if telemetryRemainingMs > Int.MaxValue.toLong then Int.MaxValue.toLong
-      else telemetryRemainingMs
-    if syncRemainingMs > 0 then math.min(syncRemainingMs.toLong, telClamped).toInt
-    else telClamped.toInt
+  /** Computes `terma_wait_events` timeout (`-1` = block indefinitely until SDL/PTY event).
+    *
+    * When `deckVisible` is `false`, telemetry ticks are suppressed so the hidden deck never wakes
+    * the process at 1 Hz. Pending PTY reads wake immediately (`0`), pending non-blocking PTY
+    * writes retry promptly (`1` ms), and active `?2026h` sync output stays bounded by its deadline.
+    */
+  def computeWaitTimeoutMs(
+      syncRemainingMs: Int,
+      telemetryRemainingMs: Long,
+      deckVisible: Boolean = true,
+      hasPendingWrites: Boolean = false,
+      hasPendingPtyRead: Boolean = false
+  ): Int =
+    if hasPendingPtyRead then 0
+    else
+      var best: Long = -1L
+      if syncRemainingMs > 0 then
+        best = syncRemainingMs.toLong
+      if deckVisible then
+        val telClamped =
+          if telemetryRemainingMs <= 0L then 0L
+          else if telemetryRemainingMs > Int.MaxValue.toLong then Int.MaxValue.toLong
+          else telemetryRemainingMs
+        best = if best < 0L then telClamped else math.min(best, telClamped)
+      if hasPendingWrites then
+        best = if best < 0L then 1L else math.min(best, 1L)
+      if best < 0L then -1 else best.toInt
+
+  /** Resolves deck logo reload transitions, rolling back on load failure when a working texture exists. */
+  def resolveLogoReload(
+      currentMode: LogoMode,
+      currentPath: String,
+      currentTexId: Int,
+      nextMode: LogoMode,
+      nextPath: String,
+      logoChanged: Boolean,
+      loadImage: String => Int
+  ): LogoReloadOutcome =
+    if !logoChanged then
+      LogoReloadOutcome(nextMode, nextPath, currentTexId, texToUnload = 0, rolledBack = false)
+    else if nextMode != LogoMode.Image then
+      LogoReloadOutcome(nextMode, nextPath, logoTexId = 0, texToUnload = currentTexId, rolledBack = false)
+    else
+      val loadedTexId = loadImage(nextPath)
+      if loadedTexId != 0 then
+        LogoReloadOutcome(nextMode, nextPath, logoTexId = loadedTexId, texToUnload = currentTexId, rolledBack = false)
+      else if currentTexId != 0 then
+        LogoReloadOutcome(currentMode, currentPath, logoTexId = currentTexId, texToUnload = 0, rolledBack = true)
+      else
+        LogoReloadOutcome(nextMode, nextPath, logoTexId = 0, texToUnload = 0, rolledBack = false)
 
   /** Maps drawable pixel coordinates `(xPx, yPx)` to 0-based shell `(col, row)`, matching `renderer.zig`.
     *
@@ -235,6 +381,10 @@ object Main:
 
       val deckController = new DeckController(config, logoTexId)
       val selection = new Selection()
+      val ptyWriteQueue = new PtyWriteQueue()
+      val nativePtyWriter: (Array[Byte], Int, Int) => Long = (bytes, offset, len) =>
+        val ptr = bytes.at(offset).asInstanceOf[Ptr[CUnsignedChar]]
+        NativeApi.terma_pty_write(ptr, len.toCSize).toLong
 
       var cellW = 10
       var cellH = 20
@@ -282,7 +432,8 @@ object Main:
           setClipboard(text)
 
         override def onPtyReply(bytes: Array[Byte]): Unit =
-          writePtyAll(bytes)
+          if bytes != null && bytes.nonEmpty then
+            ptyWriteQueue.writeOrEnqueue(bytes, 0, bytes.length, nativePtyWriter)
 
       val emulator = new TerminalEmulator(
         initialCols = cols,
@@ -292,6 +443,7 @@ object Main:
       )
 
       def syncLayoutAndPty(forceResize: Boolean): Unit =
+        val wasVisible = layout.visible
         if NativeApi.terma_get_metrics(metricsPtr) == 0 then
           cellW = math.max(1, metricsPtr._1)
           cellH = math.max(1, metricsPtr._2)
@@ -312,6 +464,12 @@ object Main:
         shellBuf.ensureCapacity(shellRows * cols)
         if layout.visible then
           deckBuf.ensureCapacity(layout.deckRows * cols)
+
+        if !wasVisible && layout.visible then
+          val nowMs = System.currentTimeMillis()
+          latestTelemetry = pollTelemetry(telemetryPtr, latestTelemetry)
+          nextTelemetryMs = nowMs + config.deck.refreshMs.toLong
+          deckDirty = true
 
         if changed then
           val remapped = emulator.resizeWithSelection(cols, shellRows, selection.currentSpan)
@@ -384,6 +542,14 @@ object Main:
         shellDirty = false
         deckDirty = false
 
+      def writePtyAll(bytes: Array[Byte]): Unit =
+        if bytes != null && bytes.nonEmpty then
+          ptyWriteQueue.writeOrEnqueue(bytes, 0, bytes.length, nativePtyWriter)
+
+      def writePtySlice(bytes: Array[Byte], length: Int): Unit =
+        if bytes != null && length > 0 then
+          ptyWriteQueue.writeOrEnqueue(bytes, 0, length, nativePtyWriter)
+
       def handleShortcut(action: ShortcutAction): Unit = action match
         case ShortcutAction.ToggleDeck =>
           if deckController.toggleManual() then
@@ -407,23 +573,33 @@ object Main:
                     s"[terma] Warning: failed to reload font '${nextFont.family}' at ${nextFont.size}pt; keeping previous font"
                   )
                   nextFont = config.font
-              if res.logoChanged then
-                val nextTexId =
-                  if res.config.deck.logoMode == LogoMode.Image then
-                    loadLogo(res.config.deck.logoPath, homeDir)
-                  else 0
-                if logoTexId != 0 then
-                  NativeApi.terma_unload_logo_image(logoTexId.toUInt)
-                logoTexId = nextTexId
+              val logoOutcome = MainLoopHelpers.resolveLogoReload(
+                currentMode = config.deck.logoMode,
+                currentPath = config.deck.logoPath,
+                currentTexId = logoTexId,
+                nextMode = res.config.deck.logoMode,
+                nextPath = res.config.deck.logoPath,
+                logoChanged = res.logoChanged,
+                loadImage = path => loadLogo(path, homeDir)
+              )
+              if logoOutcome.texToUnload != 0 then
+                NativeApi.terma_unload_logo_image(logoOutcome.texToUnload.toUInt)
+              if logoOutcome.rolledBack then
+                System.err.println("[terma] Warning: keeping previous deck logo")
+              logoTexId = logoOutcome.logoTexId
 
-              val nextCfg = res.config.copy(font = nextFont)
+              val nextDeck = res.config.deck.copy(
+                logoMode = logoOutcome.logoMode,
+                logoPath = logoOutcome.logoPath
+              )
+              val nextCfg = res.config.copy(font = nextFont, deck = nextDeck)
               config = nextCfg
               theme = nextCfg.resolvedTheme
               shortcutRouter = nextCfg.keybinds.toShortcutRouter
               val deckChanged = deckController.applyConfig(nextCfg, logoTexId)
 
               val nowMs = System.currentTimeMillis()
-              if nextTelemetryMs - nowMs > nextCfg.deck.refreshMs.toLong then
+              if layout.visible && nextTelemetryMs - nowMs > nextCfg.deck.refreshMs.toLong then
                 nextTelemetryMs = nowMs + nextCfg.deck.refreshMs.toLong
 
               if fontReloaded || deckChanged then
@@ -596,10 +772,14 @@ object Main:
       while running && NativeApi.terma_pty_is_alive().toInt == 1 do
         val nowMs = System.currentTimeMillis()
         val syncRem = emulator.remainingSyncMs(nowMs)
-        val telRem = math.max(0L, nextTelemetryMs - nowMs)
-        val timeoutMs =
-          if ptyPending then 0
-          else MainLoopHelpers.computeWaitTimeoutMs(syncRem, telRem)
+        val telRem = if layout.visible then math.max(0L, nextTelemetryMs - nowMs) else 0L
+        val timeoutMs = MainLoopHelpers.computeWaitTimeoutMs(
+          syncRemainingMs = syncRem,
+          telemetryRemainingMs = telRem,
+          deckVisible = layout.visible,
+          hasPendingWrites = ptyWriteQueue.nonEmpty,
+          hasPendingPtyRead = ptyPending
+        )
 
         val evCount = NativeApi.terma_wait_events(timeoutMs, eventPtr, EventCap)
         var ptyReadable = ptyPending
@@ -686,9 +866,12 @@ object Main:
           needsLayoutSync = false
           syncLayoutAndPty(forceResize = false)
 
+        if running && ptyWriteQueue.nonEmpty then
+          ptyWriteQueue.flush(nativePtyWriter)
+
         if running then
           val afterIoMs = System.currentTimeMillis()
-          if afterIoMs >= nextTelemetryMs then
+          if layout.visible && afterIoMs >= nextTelemetryMs then
             latestTelemetry = pollTelemetry(telemetryPtr, latestTelemetry)
             nextTelemetryMs = afterIoMs + config.deck.refreshMs.toLong
             deckDirty = true
@@ -748,26 +931,6 @@ object Main:
     Zone {
       NativeApi.terma_clipboard_set(toCString(safe))
     }
-
-  private def writePtyAll(bytes: Array[Byte]): Unit =
-    if bytes == null || bytes.isEmpty then return
-    writePtySlice(bytes, bytes.length)
-
-  private def writePtySlice(bytes: Array[Byte], length: Int): Unit =
-    val safeLen = math.min(length, bytes.length)
-    var offset = 0
-    var retries = 0
-    while offset < safeLen && retries < 8 do
-      val ptr = bytes.at(offset).asInstanceOf[Ptr[CUnsignedChar]]
-      val rem = (safeLen - offset).toCSize
-      val written = NativeApi.terma_pty_write(ptr, rem).toLong
-      if written > 0L then
-        offset += written.toInt
-        retries = 0
-      else if written == 0L then
-        retries += 1
-      else
-        return
 
   private def pollTelemetry(
       telemetryPtr: Ptr[TermaTelemetry],
