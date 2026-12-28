@@ -456,9 +456,21 @@ pub const Renderer = struct {
         }
     }
 
-    pub fn renderFrame(
+    const FrameLayout = struct {
+        deck_h: i32,
+        has_deck: bool,
+        shell_origin_y: f32,
+        invert_cursor_row: i32,
+        invert_cursor_col: i32,
+        invert_cursor_wide: bool,
+        invert_fg_rgba: u32,
+    };
+
+    fn buildFrameQuads(
         self: *Renderer,
-        font_engine: *font.FontEngine,
+        cell_w: i32,
+        cell_h: i32,
+        baseline: i32,
         win_w: i32,
         win_h: i32,
         shell_cells: ?[*]const abi.TermaCell,
@@ -467,14 +479,7 @@ pub const Renderer = struct {
         shell_bg_rgba: u32,
         cursor: ?*const abi.TermaCursor,
         deck_frame: ?*const abi.TermaDeckFrame,
-    ) void {
-        if (self.gl_handle == null or win_w <= 0 or win_h <= 0) return;
-
-        const metrics = font_engine.cellMetrics();
-        const cell_w = @max(@as(i32, 1), metrics.w);
-        const cell_h = @max(@as(i32, 1), metrics.h);
-        const baseline = metrics.baseline;
-
+    ) FrameLayout {
         self.bg_quads.clearRetainingCapacity();
         self.fg_quads.clearRetainingCapacity();
 
@@ -537,6 +542,8 @@ pub const Renderer = struct {
         var invert_cursor_col: i32 = -1;
         var invert_cursor_wide = false;
         const invert_fg_rgba = shell_bg_rgba | 0xFF;
+        var block_cursor_rect: ?Rect = null;
+        var block_cursor_rgba: u32 = 0;
 
         if (cursor) |cur| {
             if (cur.visible != 0 and cur.row >= 0 and cur.col >= 0 and cur.row < rows and cur.col < cols) {
@@ -547,7 +554,8 @@ pub const Renderer = struct {
                 }
                 if (computeCursorRect(cur.*, rows, cols, cell_w, cell_h, shell_origin_y, is_wide)) |crect| {
                     if (cur.style == abi.TERMA_CURSOR_BLOCK) {
-                        self.appendQuad(&self.bg_quads, crect, cur.rgba);
+                        block_cursor_rect = crect;
+                        block_cursor_rgba = cur.rgba;
                         if ((cur.rgba & 0xFF) >= 0xC0) {
                             invert_cursor_row = cur.row;
                             invert_cursor_col = cur.col;
@@ -577,6 +585,56 @@ pub const Renderer = struct {
             );
         }
 
+        // Emit block cursor after cell background/INVERSE/SELECTED quads so it is never occluded,
+        // while still staying in bg_quads so foreground glyphs draw cleanly on top.
+        if (block_cursor_rect) |crect| {
+            self.appendQuad(&self.bg_quads, crect, block_cursor_rgba);
+        }
+
+        return .{
+            .deck_h = deck_h,
+            .has_deck = has_deck,
+            .shell_origin_y = shell_origin_y,
+            .invert_cursor_row = invert_cursor_row,
+            .invert_cursor_col = invert_cursor_col,
+            .invert_cursor_wide = invert_cursor_wide,
+            .invert_fg_rgba = invert_fg_rgba,
+        };
+    }
+
+    pub fn renderFrame(
+        self: *Renderer,
+        font_engine: *font.FontEngine,
+        win_w: i32,
+        win_h: i32,
+        shell_cells: ?[*]const abi.TermaCell,
+        rows: i32,
+        cols: i32,
+        shell_bg_rgba: u32,
+        cursor: ?*const abi.TermaCursor,
+        deck_frame: ?*const abi.TermaDeckFrame,
+    ) void {
+        if (self.gl_handle == null or win_w <= 0 or win_h <= 0) return;
+
+        const metrics = font_engine.cellMetrics();
+        const cell_w = @max(@as(i32, 1), metrics.w);
+        const cell_h = @max(@as(i32, 1), metrics.h);
+        const baseline = metrics.baseline;
+
+        const layout = self.buildFrameQuads(
+            cell_w,
+            cell_h,
+            baseline,
+            win_w,
+            win_h,
+            shell_cells,
+            rows,
+            cols,
+            shell_bg_rgba,
+            cursor,
+            deck_frame,
+        );
+
         // Build glyph instances; if FontEngine grows or resets its atlas mid-frame, rebuild once
         // so every instance's UVs reference the current atlas texture.
         var attempt: u8 = 0;
@@ -584,7 +642,7 @@ pub const Renderer = struct {
             self.glyphs.clearRetainingCapacity();
             const gen_before = font_engine.atlasGeneration();
 
-            if (has_deck) {
+            if (layout.has_deck) {
                 const df = deck_frame.?;
                 if (df.cells != null and df.rows > 0 and df.cols > 0) {
                     self.buildRegionGlyphs(
@@ -611,15 +669,15 @@ pub const Renderer = struct {
                     shell_cells.?,
                     rows,
                     cols,
-                    shell_origin_y,
+                    layout.shell_origin_y,
                     cell_w,
                     cell_h,
                     baseline,
                     shell_bg_rgba,
-                    invert_cursor_row,
-                    invert_cursor_col,
-                    invert_cursor_wide,
-                    invert_fg_rgba,
+                    layout.invert_cursor_row,
+                    layout.invert_cursor_col,
+                    layout.invert_cursor_wide,
+                    layout.invert_fg_rgba,
                 );
             }
 
@@ -659,7 +717,7 @@ pub const Renderer = struct {
             );
         }
 
-        if (has_deck) {
+        if (layout.has_deck) {
             const df = deck_frame.?;
             if (df.logo_tex_id != 0) {
                 if (self.logos.get(df.logo_tex_id)) |meta| {
@@ -811,4 +869,46 @@ test "computeCursorRect computes block, bar, underline, wide lead, and bounds ch
     var oob = base;
     oob.row = 24;
     try std.testing.expect(computeCursorRect(oob, 24, 80, 10, 20, 0.0, false) == null);
+}
+
+test "buildFrameQuads emits TERMA_CURSOR_BLOCK after cell background quads" {
+    var r: Renderer = .{
+        .allocator = std.testing.allocator,
+        .gl_handle = null,
+        .bg_quads = .empty,
+        .fg_quads = .empty,
+        .glyphs = .empty,
+        .row_cps = .empty,
+        .row_flags = .empty,
+        .shaped_buf = .empty,
+        .logos = .empty,
+    };
+    defer r.deinit();
+
+    const cells = [_]abi.TermaCell{
+        .{ .codepoint = 'A', .fg_rgba = 0xFFFFFFFF, .bg_rgba = 0x112233FF, .flags = abi.TERMA_FLAG_INVERSE },
+        .{ .codepoint = 'B', .fg_rgba = 0xFFFFFFFF, .bg_rgba = 0x445566FF, .flags = abi.TERMA_FLAG_SELECTED },
+    };
+    const cursor: abi.TermaCursor = .{
+        .row = 0,
+        .col = 0,
+        .rgba = 0xFF00AAFF,
+        .style = abi.TERMA_CURSOR_BLOCK,
+        .visible = 1,
+    };
+
+    const layout = r.buildFrameQuads(10, 20, 16, 200, 100, &cells, 1, 2, 0x000000CC, &cursor, null);
+    try std.testing.expectEqual(@as(i32, 0), layout.invert_cursor_row);
+    try std.testing.expectEqual(@as(i32, 0), layout.invert_cursor_col);
+    // Expected order in bg_quads: [0] shell pane bg, [1] cell 0 bg, [2] cell 1 bg, [3] block cursor.
+    try std.testing.expectEqual(@as(usize, 4), r.bg_quads.items.len);
+    const cursor_quad = r.bg_quads.items[r.bg_quads.items.len - 1];
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), cursor_quad.x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), cursor_quad.y, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), cursor_quad.w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), cursor_quad.h, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), cursor_quad.r, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), cursor_quad.g, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 170.0 / 255.0), cursor_quad.b, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), cursor_quad.a, 0.001);
 }

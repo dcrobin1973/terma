@@ -22,26 +22,26 @@ export fn terma_cell_sizeof() callconv(.c) i32 {
     return @intCast(@sizeOf(abi.TermaCell));
 }
 
-export fn terma_init(
+fn initInner(
     font_family: ?[*:0]const u8,
     font_size: f32,
     ligatures: u8,
     win_w: i32,
     win_h: i32,
-) callconv(.c) i32 {
-    if (win_w <= 0 or win_h <= 0) return -1;
+) !void {
+    if (win_w <= 0 or win_h <= 0) return error.InvalidWindowSize;
     terma_shutdown();
 
-    var win = window.Window.init(win_w, win_h) catch return -1;
+    var win = try window.Window.init(win_w, win_h);
     errdefer win.deinit();
 
     const family_slice: []const u8 = if (font_family) |p| std.mem.span(p) else "monospace";
     const dpi_scale: f32 = if (win.metrics.dpi_scale > 0.0) win.metrics.dpi_scale else 1.0;
 
-    var fe = font.FontEngine.init(allocator, family_slice, font_size, dpi_scale, ligatures != 0) catch return -1;
+    var fe = try font.FontEngine.init(allocator, family_slice, font_size, dpi_scale, ligatures != 0);
     errdefer fe.deinit();
 
-    var rend = renderer.Renderer.init(allocator) catch return -1;
+    var rend = try renderer.Renderer.init(allocator);
     errdefer rend.deinit();
 
     win.setPtyFd(pty.masterFd());
@@ -49,6 +49,16 @@ export fn terma_init(
     active_window = win;
     active_font = fe;
     active_renderer = rend;
+}
+
+export fn terma_init(
+    font_family: ?[*:0]const u8,
+    font_size: f32,
+    ligatures: u8,
+    win_w: i32,
+    win_h: i32,
+) callconv(.c) i32 {
+    initInner(font_family, font_size, ligatures, win_w, win_h) catch return -1;
     return 0;
 }
 
