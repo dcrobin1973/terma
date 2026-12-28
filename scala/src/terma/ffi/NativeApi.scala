@@ -167,6 +167,7 @@ object NativeApi:
 
   def terma_poll_telemetry(out_stats: Ptr[TermaTelemetry]): CInt = extern
   def terma_get_static_sysinfo(out_info: Ptr[TermaStaticSysInfo]): CInt = extern
+  def terma_get_active_shell(buf: CString, cap: CSize): CInt = extern
   def terma_clipboard_get(buf: CString, cap: CSize): CInt = extern
   def terma_clipboard_set(text: CString): CInt = extern
   def terma_set_window_title(title: CString): Unit = extern

@@ -395,12 +395,142 @@ fn detectWmName() []const u8 {
     return "unknown";
 }
 
+const c_tty = struct {
+    extern "c" fn tcgetpgrp(fd: c_int) std.posix.pid_t;
+};
+
 fn detectShellName() []const u8 {
     if (nonEmptyEnv("SHELL")) |shell_path| {
         const base = std.fs.path.basename(shell_path);
         if (base.len > 0) return base;
     }
     return "sh";
+}
+
+pub fn normalizeShellName(raw: []const u8) []const u8 {
+    var trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len > 1 and trimmed[0] == '-') {
+        trimmed = trimmed[1..];
+    }
+    return trimmed;
+}
+
+pub fn isKnownShell(raw: []const u8) bool {
+    const name = normalizeShellName(raw);
+    if (name.len == 0) return false;
+    const known = [_][]const u8{
+        "sh",      "bash",  "rbash",  "zsh",   "fish",  "dash",
+        "ash",     "ksh",   "mksh",   "tcsh",  "csh",   "nu",
+        "nushell", "elvish", "xonsh", "ion",   "pwsh",  "osh",
+        "ysh",     "oil",   "murex",  "hilbish", "busybox",
+    };
+    for (known) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
+pub fn parseProcStatPpid(stat_contents: []const u8) ?std.posix.pid_t {
+    // Format: "<pid> (<comm>) <state> <ppid> ..." — comm may contain spaces and ')'.
+    const close_paren = std.mem.lastIndexOfScalar(u8, stat_contents, ')') orelse return null;
+    if (close_paren + 1 >= stat_contents.len) return null;
+    const after = std.mem.trimStart(u8, stat_contents[close_paren + 1 ..], " ");
+    var it = std.mem.tokenizeScalar(u8, after, ' ');
+    _ = it.next() orelse return null; // state char
+    const ppid_tok = it.next() orelse return null;
+    return std.fmt.parseInt(std.posix.pid_t, ppid_tok, 10) catch null;
+}
+
+fn readProcComm(pid: std.posix.pid_t, out_buf: []u8) ?[]const u8 {
+    if (pid <= 0) return null;
+    var path_buf: [64]u8 = undefined;
+    const path = bufPrintZ(&path_buf, "/proc/{d}/comm", .{pid}) catch return null;
+    const raw = readFilePrefixZ(path, out_buf) orelse return null;
+    const name = normalizeShellName(raw);
+    return if (name.len > 0) name else null;
+}
+
+fn readProcPpid(pid: std.posix.pid_t) ?std.posix.pid_t {
+    if (pid <= 0) return null;
+    var path_buf: [64]u8 = undefined;
+    const path = bufPrintZ(&path_buf, "/proc/{d}/stat", .{pid}) catch return null;
+    var stat_buf: [512]u8 = undefined;
+    const contents = readFilePrefixZ(path, &stat_buf) orelse return null;
+    return parseProcStatPpid(contents);
+}
+
+/// Detects the active interactive shell attached to the PTY by walking the parent
+/// process chain from `tcgetpgrp(master_fd)` up to `child_pid`. Keeps reporting the
+/// active shell even while a transient foreground command (e.g. `sleep`, `git`) runs.
+pub fn detectLiveShell(
+    master_fd: ?std.posix.fd_t,
+    child_pid: ?std.posix.pid_t,
+    out_buf: []u8,
+) []const u8 {
+    var start_pid: std.posix.pid_t = 0;
+    if (master_fd) |fd| {
+        if (fd >= 0) {
+            const pgrp = c_tty.tcgetpgrp(fd);
+            if (pgrp > 0) start_pid = pgrp;
+        }
+    }
+    if (start_pid <= 0) {
+        if (child_pid) |cpid| {
+            if (cpid > 0) start_pid = cpid;
+        }
+    }
+
+    var comm_buf: [128]u8 = undefined;
+    if (start_pid > 0) {
+        var pid: std.posix.pid_t = start_pid;
+        var depth: usize = 0;
+        while (pid > 1 and depth < 32) : (depth += 1) {
+            if (readProcComm(pid, &comm_buf)) |comm| {
+                if (isKnownShell(comm)) {
+                    const n = @min(comm.len, out_buf.len);
+                    @memcpy(out_buf[0..n], comm[0..n]);
+                    return out_buf[0..n];
+                }
+            }
+            if (child_pid) |cpid| {
+                if (pid == cpid) break;
+            }
+            const next_ppid = readProcPpid(pid) orelse break;
+            if (next_ppid == pid or next_ppid <= 1) break;
+            pid = next_ppid;
+        }
+    }
+
+    // Fallback: child process comm (e.g. custom shell or `-e` command), else `$SHELL`.
+    if (child_pid) |cpid| {
+        if (readProcComm(cpid, &comm_buf)) |comm| {
+            const n = @min(comm.len, out_buf.len);
+            @memcpy(out_buf[0..n], comm[0..n]);
+            return out_buf[0..n];
+        }
+    }
+
+    const fallback = detectShellName();
+    const n = @min(fallback.len, out_buf.len);
+    @memcpy(out_buf[0..n], fallback[0..n]);
+    return out_buf[0..n];
+}
+
+test "parseProcStatPpid handles spaces and parentheses in comm" {
+    const line = "4242 (my (weird) proc) S 1337 4242 1337 0 -1 4194304\n";
+    try std.testing.expectEqual(@as(?std.posix.pid_t, 1337), parseProcStatPpid(line));
+    try std.testing.expectEqual(@as(?std.posix.pid_t, null), parseProcStatPpid("bad line"));
+}
+
+test "isKnownShell recognizes common shells including login prefix and rejects non-shells" {
+    try std.testing.expect(isKnownShell("fish"));
+    try std.testing.expect(isKnownShell("bash"));
+    try std.testing.expect(isKnownShell("-zsh"));
+    try std.testing.expect(isKnownShell("nu"));
+    try std.testing.expect(isKnownShell("sh"));
+    try std.testing.expect(!isKnownShell("sleep"));
+    try std.testing.expect(!isKnownShell("nvim"));
+    try std.testing.expect(!isKnownShell("git"));
 }
 
 test "parseProcStat computes CPU delta percentage" {

@@ -470,6 +470,7 @@ object Main:
     val metricsPtr = stdlib.malloc(sizeof[TermaMetrics]).asInstanceOf[Ptr[TermaMetrics]]
     val telemetryPtr = stdlib.malloc(sizeof[TermaTelemetry]).asInstanceOf[Ptr[TermaTelemetry]]
     val sysInfoPtr = stdlib.malloc(sizeof[TermaStaticSysInfo]).asInstanceOf[Ptr[TermaStaticSysInfo]]
+    val shellNamePtr = stdlib.malloc(128.toCSize).asInstanceOf[Ptr[CChar]]
 
     var logoTexId: Int = 0
     var ptySpawned: Boolean = false
@@ -477,7 +478,7 @@ object Main:
     try
       if ptyReadPtr == null || clipPtr == null || eventPtr == null ||
         cursorPtr == null || deckFramePtr == null || metricsPtr == null ||
-        telemetryPtr == null || sysInfoPtr == null
+        telemetryPtr == null || sysInfoPtr == null || shellNamePtr == null
       then
         System.err.println("[terma] Error: failed to allocate native buffers")
         return 1
@@ -485,7 +486,7 @@ object Main:
       val ptyScalaBuf = new Array[Byte](MainLoopHelpers.PtyBatchBytes)
       val textScalaBuf = new Array[Byte](32)
 
-      val staticSysInfo = readStaticSysInfo(sysInfoPtr)
+      var staticSysInfo = readStaticSysInfo(sysInfoPtr)
       var latestTelemetry = pollTelemetry(telemetryPtr, TelemetrySnapshot(0.0f, 0L, 0L, Float.NaN, 0L))
       var nextTelemetryMs = System.currentTimeMillis() + config.deck.refreshMs.toLong
 
@@ -598,6 +599,7 @@ object Main:
         if !wasVisible && layout.visible then
           val nowMs = System.currentTimeMillis()
           latestTelemetry = pollTelemetry(telemetryPtr, latestTelemetry)
+          staticSysInfo = refreshActiveShell(shellNamePtr, staticSysInfo)
           nextTelemetryMs = nowMs + config.deck.refreshMs.toLong
           deckDirty = true
 
@@ -991,6 +993,7 @@ object Main:
         System.err.println(s"[terma] Error: failed to spawn '$desc' (code $spawnRc)")
         return 1
       ptySpawned = true
+      staticSysInfo = refreshActiveShell(shellNamePtr, staticSysInfo)
       NativeApi.terma_pty_resize(
         clampU16(cols),
         clampU16(shellRows),
@@ -1110,6 +1113,7 @@ object Main:
           val afterIoMs = System.currentTimeMillis()
           if layout.visible && afterIoMs >= nextTelemetryMs then
             latestTelemetry = pollTelemetry(telemetryPtr, latestTelemetry)
+            staticSysInfo = refreshActiveShell(shellNamePtr, staticSysInfo)
             nextTelemetryMs = afterIoMs + config.deck.refreshMs.toLong
             deckDirty = true
 
@@ -1128,6 +1132,7 @@ object Main:
       if metricsPtr != null then stdlib.free(metricsPtr.asInstanceOf[Ptr[Byte]])
       if telemetryPtr != null then stdlib.free(telemetryPtr.asInstanceOf[Ptr[Byte]])
       if sysInfoPtr != null then stdlib.free(sysInfoPtr.asInstanceOf[Ptr[Byte]])
+      if shellNamePtr != null then stdlib.free(shellNamePtr.asInstanceOf[Ptr[Byte]])
       if logoTexId != 0 then
         NativeApi.terma_unload_logo_image(logoTexId.toUInt)
       if ptySpawned then
@@ -1168,6 +1173,19 @@ object Main:
     Zone {
       NativeApi.terma_clipboard_set(toCString(safe))
     }
+
+  private def refreshActiveShell(buf: Ptr[CChar], current: StaticSysInfo): StaticSysInfo =
+    val n = NativeApi.terma_get_active_shell(buf, 128.toCSize)
+    if n > 0 then
+      val safeLen = math.min(n, 127)
+      val bytes = new Array[Byte](safeLen)
+      var i = 0
+      while i < safeLen do
+        bytes(i) = buf(i)
+        i += 1
+      val live = new String(bytes, StandardCharsets.UTF_8)
+      if live != current.shellName then current.copy(shellName = live) else current
+    else current
 
   private def pollTelemetry(
       telemetryPtr: Ptr[TermaTelemetry],

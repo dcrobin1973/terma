@@ -111,6 +111,10 @@ pub const Pty = struct {
         return if (self.master_fd >= 0) self.master_fd else null;
     }
 
+    pub fn childPid(self: *const Pty) ?std.posix.pid_t {
+        return if (!self.exited and self.child_pid > 0) self.child_pid else null;
+    }
+
     pub fn read(self: *Pty, buf: []u8) isize {
         if (self.master_fd < 0) return -1;
         if (buf.len == 0) return 0;
@@ -221,6 +225,13 @@ var active: ?Pty = null;
 pub fn masterFd() ?std.posix.fd_t {
     if (active) |*p| {
         return p.masterFd();
+    }
+    return null;
+}
+
+pub fn childPid() ?std.posix.pid_t {
+    if (active) |*p| {
+        return p.childPid();
     }
     return null;
 }

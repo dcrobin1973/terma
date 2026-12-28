@@ -246,6 +246,17 @@ export fn terma_get_static_sysinfo(out_info: ?*abi.TermaStaticSysInfo) callconv(
     return telemetry.readStaticSysInfo(info);
 }
 
+export fn terma_get_active_shell(buf: ?[*]u8, cap: usize) callconv(.c) i32 {
+    const dst = buf orelse return -1;
+    if (cap == 0) return -1;
+    var tmp: [128]u8 = undefined;
+    const name = telemetry.detectLiveShell(pty.masterFd(), pty.childPid(), &tmp);
+    const n = @min(name.len, cap - 1);
+    @memcpy(dst[0..n], name[0..n]);
+    dst[n] = 0;
+    return @intCast(n);
+}
+
 export fn terma_clipboard_get(buf: ?[*]u8, cap: usize) callconv(.c) i32 {
     const ptr = buf orelse return -1;
     if (cap == 0) return -1;
@@ -360,6 +371,31 @@ test "terma_poll_telemetry and terma_get_static_sysinfo C ABI" {
     try std.testing.expectEqual(@as(i32, 0), terma_get_static_sysinfo(&info));
     try std.testing.expect(std.mem.sliceTo(&info.os_name, 0).len > 0);
     try std.testing.expect(std.mem.sliceTo(&info.kernel, 0).len > 0);
+}
+
+test "terma_get_active_shell tracks live PTY shell switch and ignores transient child command" {
+    try std.testing.expectEqual(@as(i32, -1), terma_get_active_shell(null, 32));
+    try std.testing.expectEqual(@as(i32, -1), terma_get_active_shell(@ptrFromInt(1), 0));
+
+    // Spawn sh which switches into bash (with job control so it takes foreground pgrp)
+    // running a transient sleep; live shell must report "bash" (not "sh", "fish", or "sleep").
+    const argv = [_]?[*:0]const u8{ "/bin/sh", "-c", "bash -m -c 'sleep 0.4; true'; true" };
+    try std.testing.expectEqual(@as(i32, 0), terma_pty_spawn_argv(&argv, 3, 80, 24));
+    defer terma_pty_close();
+
+    var shell_buf: [64]u8 = undefined;
+    var saw_bash = false;
+    var attempts: usize = 0;
+    while (attempts < 40) : (attempts += 1) {
+        const n = terma_get_active_shell(&shell_buf, shell_buf.len);
+        if (n > 0 and std.mem.eql(u8, shell_buf[0..@intCast(n)], "bash")) {
+            saw_bash = true;
+            break;
+        }
+        var empty = [_]std.posix.pollfd{};
+        _ = std.posix.poll(&empty, 15) catch 0;
+    }
+    try std.testing.expect(saw_bash);
 }
 
 test "uninitialized window/renderer C ABI exports fail safely without crashing" {

@@ -151,6 +151,7 @@ void terma_set_padding(int32_t pad_x, int32_t pad_y);
 /* Telemetry & OS integration */
 int32_t terma_poll_telemetry(TermaTelemetry* out_stats);
 int32_t terma_get_static_sysinfo(TermaStaticSysInfo* out_info);
+int32_t terma_get_active_shell(char* buf, size_t cap);
 int32_t terma_clipboard_get(char* buf, size_t cap);
 int32_t terma_clipboard_set(const char* text);
 void terma_set_window_title(const char* title);
