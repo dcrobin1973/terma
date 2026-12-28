@@ -426,7 +426,7 @@ final class TerminalEmulator(
       case 'B' | 'e' =>
         moveDown(paramAt(params, count, 0, 1))
       case 'C' | 'a' =>
-        curCol = math.min(screenBuf.cols - 1, curCol + paramAt(params, count, 0, 1))
+        curCol = addClamp(curCol, paramAt(params, count, 0, 1), curCol, screenBuf.cols - 1)
         pendingWrap = false
       case 'D' =>
         curCol = math.max(0, curCol - paramAt(params, count, 0, 1))
@@ -468,7 +468,7 @@ final class TerminalEmulator(
         screenBuf.scrollDown(scrollTop, scrollBottom, paramAt(params, count, 0, 1), curBg)
       case 'X' =>
         val n = paramAt(params, count, 0, 1)
-        eraseRange(curRow, curCol, math.min(screenBuf.cols, curCol + n))
+        eraseRange(curRow, curCol, addClamp(curCol, n, curCol, screenBuf.cols))
         pendingWrap = false
       case 'Z' =>
         backwardTabs(paramAt(params, count, 0, 1))
@@ -485,7 +485,7 @@ final class TerminalEmulator(
       case 'd' =>
         val row1 = paramAt(params, count, 0, 1)
         curRow =
-          if originMode then clampInt(scrollTop + row1 - 1, scrollTop, scrollBottom)
+          if originMode then addClamp(scrollTop, row1 - 1, scrollTop, scrollBottom)
           else clampInt(row1 - 1, 0, screenBuf.rows - 1)
         pendingWrap = false
       case 'g' =>
@@ -799,12 +799,12 @@ final class TerminalEmulator(
 
   private def moveDown(n: Int): Unit =
     val ceil = if curRow <= scrollBottom then scrollBottom else screenBuf.rows - 1
-    curRow = math.min(ceil, curRow + n)
+    curRow = addClamp(curRow, n, curRow, ceil)
     pendingWrap = false
 
   private def setCursorPosition(row1: Int, col1: Int): Unit =
     curRow =
-      if originMode then clampInt(scrollTop + row1 - 1, scrollTop, scrollBottom)
+      if originMode then addClamp(scrollTop, row1 - 1, scrollTop, scrollBottom)
       else clampInt(row1 - 1, 0, screenBuf.rows - 1)
     curCol = clampInt(col1 - 1, 0, screenBuf.cols - 1)
     pendingWrap = false
@@ -1003,3 +1003,9 @@ final class TerminalEmulator(
     if v < lo then lo
     else if v > hi then hi
     else v
+
+  private inline def addClamp(base: Int, delta: Int, lo: Int, hi: Int): Int =
+    val sum = base.toLong + delta.toLong
+    if sum < lo.toLong then lo
+    else if sum > hi.toLong then hi
+    else sum.toInt

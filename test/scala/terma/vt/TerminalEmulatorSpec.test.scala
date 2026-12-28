@@ -256,3 +256,32 @@ class TerminalEmulatorSpec extends munit.FunSuite:
     assertEquals(remapped, Some(SelectionSpan(GridPoint(0, 2), GridPoint(1, 2))))
     assertEquals(rowText(emu, 0), "01234")
     assertEquals(rowText(emu, 1), "56789")
+
+  test("9. huge saturating CSI numeric parameters clamp without 32-bit integer overflow"):
+    val emu = new TerminalEmulator(initialCols = 10, initialRows = 6)
+
+    // CUF (CSI C) and CUD (CSI B) from non-zero cursor positions.
+    feedStr(emu, "\u001b[2;3H\u001b[9999999999C")
+    assertEquals(emu.cursorRow, 1)
+    assertEquals(emu.cursorCol, 9)
+    feedStr(emu, "\u001b[9999999999B")
+    assertEquals(emu.cursorRow, 5)
+    assertEquals(emu.cursorCol, 9)
+
+    // ECH (CSI X) from non-zero column erases through end of line without crashing.
+    feedStr(emu, "\u001b[1;1H0123456789\u001b[1;4H\u001b[9999999999X")
+    assertEquals(rowText(emu, 0), "012")
+    assertEquals(emu.cursorRow, 0)
+    assertEquals(emu.cursorCol, 3)
+
+    // Origin-mode CUP (CSI H) and VPA (CSI d) with scrollTop >= 2 clamp to scrollBottom.
+    feedStr(emu, "\u001b[3;5r\u001b[?6h\u001b[9999999999H")
+    assertEquals(emu.cursorRow, 4)
+    assertEquals(emu.cursorCol, 0)
+    feedStr(emu, "\u001b[1;1H\u001b[9999999999d")
+    assertEquals(emu.cursorRow, 4)
+    assertEquals(emu.cursorCol, 0)
+
+    // Ensure subsequent printable output writes cleanly at the clamped cell.
+    feedStr(emu, "Z")
+    assertEquals(emu.screen.activeRow(4).codepoints(0), 'Z'.toInt)
