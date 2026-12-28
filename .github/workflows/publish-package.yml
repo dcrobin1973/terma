@@ -1,0 +1,71 @@
+name: Publish GitHub Package
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish as a GitHub Package (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish-ghcr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          TAG="${RELEASE_TAG:-$INPUT_TAG}"
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "repo_lower=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Download and verify release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p release-assets
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D release-assets
+          cd release-assets
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
+
+      - name: Set up ORAS
+        uses: oras-project/setup-oras@v1
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GITHUB_TOKEN" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push Terma package to GitHub Packages (GHCR)
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+          REPO_LOWER: ${{ steps.meta.outputs.repo_lower }}
+        run: |
+          cd release-assets
+          oras push \
+            --artifact-type application/vnd.terma.release.v1 \
+            --annotation "org.opencontainers.image.title=Terma" \
+            --annotation "org.opencontainers.image.description=Native Linux/Wayland terminal emulator with a baked-in live fastfetch deck (Scala Native + Zig)" \
+            --annotation "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --annotation "org.opencontainers.image.url=https://github.com/${{ github.repository }}/releases/tag/${TAG}" \
+            --annotation "org.opencontainers.image.version=${VER}" \
+            --annotation "org.opencontainers.image.licenses=MIT" \
+            "ghcr.io/${REPO_LOWER}:${TAG},latest" \
+            "terma-${VER}-x86_64.flatpak:application/vnd.flatpak.bundle" \
+            "terma-${VER}-linux-x86_64.tar.gz:application/gzip" \
+            "SHA256SUMS.txt:text/plain"
