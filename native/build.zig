@@ -34,6 +34,13 @@ fn addFontShim(b: *std.Build, module: *std.Build.Module) void {
     });
 }
 
+fn addSdlGlShim(b: *std.Build, module: *std.Build.Module) void {
+    module.addCSourceFile(.{
+        .file = b.path("src/sdl_gl_shim.c"),
+        .flags = &.{ "-std=c11", "-O2", "-Wall", "-Wextra" },
+    });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -46,6 +53,7 @@ pub fn build(b: *std.Build) void {
     configureNativeModule(b, lib_mod);
     addImageShim(b, lib_mod);
     addFontShim(b, lib_mod);
+    addSdlGlShim(b, lib_mod);
 
     const lib = b.addLibrary(.{
         .name = "terma_native",
@@ -62,6 +70,7 @@ pub fn build(b: *std.Build) void {
     configureNativeModule(b, test_mod);
     addImageShim(b, test_mod);
     addFontShim(b, test_mod);
+    addSdlGlShim(b, test_mod);
 
     const lib_tests = b.addTest(.{
         .root_module = test_mod,
@@ -124,6 +133,32 @@ pub fn build(b: *std.Build) void {
     });
     const run_font_tests = b.addRunArtifact(font_tests);
 
+    const renderer_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/renderer.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    configureNativeModule(b, renderer_test_mod);
+    addImageShim(b, renderer_test_mod);
+    addFontShim(b, renderer_test_mod);
+    addSdlGlShim(b, renderer_test_mod);
+    const renderer_tests = b.addTest(.{
+        .root_module = renderer_test_mod,
+    });
+    const run_renderer_tests = b.addRunArtifact(renderer_tests);
+
+    const window_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/window.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    configureNativeModule(b, window_test_mod);
+    addSdlGlShim(b, window_test_mod);
+    const window_tests = b.addTest(.{
+        .root_module = window_test_mod,
+    });
+    const run_window_tests = b.addRunArtifact(window_tests);
+
     const test_step = b.step("test", "Run Zig native unit tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_abi_tests.step);
@@ -131,4 +166,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_telemetry_tests.step);
     test_step.dependOn(&run_image_tests.step);
     test_step.dependOn(&run_font_tests.step);
+    test_step.dependOn(&run_renderer_tests.step);
+    test_step.dependOn(&run_window_tests.step);
 }
