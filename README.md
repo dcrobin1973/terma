@@ -1,0 +1,2 @@
+# terma
+An terminal emulator.
