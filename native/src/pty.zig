@@ -59,7 +59,10 @@ pub const Pty = struct {
             return .{ .err = @intFromEnum(std.c.E.@"2BIG") };
         }
 
-        const resolved_shell = resolveShell(shell);
+        var shell_buf: [4096:0]u8 = undefined;
+        const resolved_shell = copyResolvedShell(shell, &shell_buf) orelse {
+            return .{ .err = @intFromEnum(std.c.E.NAMETOOLONG) };
+        };
         var argv: [max_args + 2]?[*:0]const u8 = undefined;
         argv[0] = resolved_shell;
         for (args, 0..) |arg, i| {
@@ -281,6 +284,14 @@ fn resolveShell(shell: [*:0]const u8) [*:0]const u8 {
     return "/bin/sh";
 }
 
+fn copyResolvedShell(shell: [*:0]const u8, buf: *[4096:0]u8) ?[*:0]const u8 {
+    const src = std.mem.span(resolveShell(shell));
+    if (src.len >= buf.len) return null;
+    @memcpy(buf[0..src.len], src);
+    buf[src.len] = 0;
+    return @ptrCast(buf.ptr);
+}
+
 fn setNonBlockAndCloexec(fd: std.posix.fd_t) c_int {
     const fd_flags = std.c.fcntl(fd, std.c.F.GETFD, @as(c_int, 0));
     if (fd_flags < 0) return @intFromEnum(std.c.errno(fd_flags));
@@ -432,4 +443,20 @@ test "pty empty shell falls back to SHELL or /bin/sh" {
     var buf: [4096]u8 = undefined;
     const output = try collectOutput(&p, &buf);
     try std.testing.expect(std.mem.indexOf(u8, output, "FALLBACK_OK") != null);
+}
+
+test "copyResolvedShell copies shell into caller-owned buffer and rejects overlong paths" {
+    var buf: [4096:0]u8 = undefined;
+    const explicit = copyResolvedShell("/bin/zsh", &buf) orelse return error.ExpectedShell;
+    try std.testing.expectEqualStrings("/bin/zsh", std.mem.span(explicit));
+    try std.testing.expect(@intFromPtr(explicit) == @intFromPtr(&buf));
+
+    const fallback = copyResolvedShell("", &buf) orelse return error.ExpectedShell;
+    try std.testing.expect(std.mem.span(fallback).len > 0);
+    try std.testing.expect(@intFromPtr(fallback) == @intFromPtr(&buf));
+
+    var too_long: [4096:0]u8 = undefined;
+    @memset(too_long[0..too_long.len], 'a');
+    too_long[too_long.len] = 0;
+    try std.testing.expect(copyResolvedShell(&too_long, &buf) == null);
 }

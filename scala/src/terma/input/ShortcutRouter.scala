@@ -68,10 +68,25 @@ object ShortcutRouter:
   /** Builds a router from defaults, replacing any action present in `overrides` whose spec parses. */
   def fromConfig(overrides: Map[ShortcutAction, String]): ShortcutRouter =
     var table = defaultBindings
-    overrides.foreach { case (action, spec) =>
-      parse(spec).foreach { binding =>
-        table = table.filterNot(_._2 == action) + (binding -> action)
-      }
+    val parsedOverrides = overrides.flatMap { case (action, spec) =>
+      parse(spec).map(binding => action -> binding)
+    }
+    val overriddenActions = parsedOverrides.keySet
+    table = table.filterNot { case (_, action) => overriddenActions.contains(action) }
+    parsedOverrides.foreach { case (action, binding) =>
+      table = table + (binding -> action)
+    }
+    // Preserve Ctrl+Shift+= (Ctrl++) and Ctrl+Plus aliases when FontIncrease is bound to Ctrl+Equal.
+    parsedOverrides.get(ShortcutAction.FontIncrease).foreach { binding =>
+      if binding == ShortcutBinding(SdlKey.Equals, KeyMod.Ctrl) then
+        val aliases = List(
+          ShortcutBinding(SdlKey.Equals, KeyMod.Ctrl | KeyMod.Shift),
+          ShortcutBinding(SdlKey.Plus, KeyMod.Ctrl)
+        )
+        aliases.foreach { alias =>
+          if !table.contains(alias) then
+            table = table + (alias -> ShortcutAction.FontIncrease)
+        }
     }
     new ShortcutRouter(table)
 

@@ -5,7 +5,7 @@ import scala.scalanative.libc.{stdlib, string}
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 import terma.config.{Config, LogoMode, Theme}
-import terma.deck.{DeckController, DeckLayout, StaticSysInfo, TelemetrySnapshot}
+import terma.deck.{BuiltinArt, DeckController, DeckLayout, StaticSysInfo, TelemetrySnapshot}
 import terma.ffi.*
 import terma.grid.{GridPoint, ScreenBuffer}
 import terma.input.{KeyEncoder, KeyMod, SdlKey, Selection, ShortcutAction, ShortcutRouter}
@@ -175,9 +175,33 @@ object MainLoopHelpers:
       else
         LogoReloadOutcome(nextMode, nextPath, logoTexId = 0, texToUnload = 0, rolledBack = false)
 
+  /** Returns `true` when drawable dimensions are non-positive (e.g. minimized/unmapped `0x0`),
+    * so layout and scrollback reflow are skipped until a valid size arrives.
+    */
+  def shouldSkipResize(winW: Int, winH: Int): Boolean =
+    winW <= 0 || winH <= 0
+
+  /** Computes terminal column count from drawable width, cell width, and horizontal window padding. */
+  def computeCols(winW: Int, cellW: Int, padX: Int = 0): Int =
+    val safeCellW = math.max(1, cellW)
+    val usableW = math.max(0, winW - 2 * math.max(0, padX))
+    math.max(1, usableW / safeCellW)
+
+  /** Gates one-shot shortcuts (`ToggleDeck`, `ReloadConfig`, `Copy`) against key auto-repeat events. */
+  def shouldTriggerShortcut(action: ShortcutAction, isRepeat: Boolean): Boolean =
+    if !isRepeat then true
+    else
+      action match
+        case ShortcutAction.ToggleDeck | ShortcutAction.ReloadConfig | ShortcutAction.Copy =>
+          false
+        case ShortcutAction.FontIncrease | ShortcutAction.FontDecrease |
+             ShortcutAction.ScrollPageUp | ShortcutAction.ScrollPageDown |
+             ShortcutAction.Paste =>
+          true
+
   /** Maps drawable pixel coordinates `(xPx, yPx)` to 0-based shell `(col, row)`, matching `renderer.zig`.
     *
-    * Returns `None` when the pointer lies inside the top deck or divider (`yPx < deckHeightPx`).
+    * Returns `None` when the pointer lies above the first rendered shell row (`yPx < deckHeightPx + padY`).
     */
   def pixelToShellCell(
       xPx: Int,
@@ -186,14 +210,18 @@ object MainLoopHelpers:
       cellW: Int,
       cellH: Int,
       cols: Int,
-      shellRows: Int
+      shellRows: Int,
+      padX: Int = 0,
+      padY: Int = 0
   ): Option[(Int, Int)] =
     if cellW <= 0 || cellH <= 0 || cols <= 0 || shellRows <= 0 then None
     else
-      val shellY = yPx - math.max(0, deckHeightPx)
+      val safePadX = math.max(0, padX)
+      val safePadY = math.max(0, padY)
+      val shellY = yPx - (math.max(0, deckHeightPx) + safePadY)
       if shellY < 0 then None
       else
-        val col = clampInt(math.max(0, xPx) / cellW, 0, cols - 1)
+        val col = clampInt(math.max(0, xPx - safePadX) / cellW, 0, cols - 1)
         val row = clampInt(shellY / cellH, 0, shellRows - 1)
         Some((col, row))
 
@@ -205,14 +233,18 @@ object MainLoopHelpers:
       cellW: Int,
       cellH: Int,
       cols: Int,
-      shellRows: Int
+      shellRows: Int,
+      padX: Int = 0,
+      padY: Int = 0
   ): (Int, Int) =
     if cols <= 0 || shellRows <= 0 then (0, 0)
     else
       val safeCellW = math.max(1, cellW)
       val safeCellH = math.max(1, cellH)
-      val shellX = math.max(0, xPx)
-      val shellY = math.max(0, yPx - math.max(0, deckHeightPx))
+      val safePadX = math.max(0, padX)
+      val safePadY = math.max(0, padY)
+      val shellX = math.max(0, xPx - safePadX)
+      val shellY = math.max(0, yPx - (math.max(0, deckHeightPx) + safePadY))
       val col = clampInt(shellX / safeCellW, 0, cols - 1)
       val row = clampInt(shellY / safeCellH, 0, shellRows - 1)
       (col, row)
@@ -240,8 +272,8 @@ object MainLoopHelpers:
     val hasCtrl = (mods & KeyMod.Ctrl) != 0
     val hasAlt = (mods & KeyMod.Alt) != 0
     val hasGui = (mods & KeyMod.Gui) != 0
-    if hasCtrl || hasAlt then return true
     if hasGui then return false
+    if hasCtrl || hasAlt then return true
 
     sdlKey match
       case SdlKey.Up | SdlKey.Down | SdlKey.Left | SdlKey.Right |
@@ -265,12 +297,7 @@ object MainLoopHelpers:
     math.max(Config.MinFontSize.toFloat, math.min(Config.MaxFontSize.toFloat, size))
 
   def expandHome(rawPath: String, home: String): String =
-    if rawPath == null then ""
-    else
-      val trimmed = rawPath.trim
-      if trimmed == "~" && home.nonEmpty then home
-      else if trimmed.startsWith("~/") && home.nonEmpty then home + trimmed.substring(1)
-      else trimmed
+    BuiltinArt.expandHome(rawPath, home)
 
   def sdlMouseButtonToXterm(sdlButton: Int): Option[Int] = sdlButton match
     case 1 => Some(0)
@@ -347,6 +374,8 @@ object Main:
       System.err.println(s"[terma] Error: failed to initialize native window/font/renderer (code $initRc)")
       return 1
 
+    NativeApi.terma_set_padding(config.window.paddingX, config.window.paddingY)
+
     val shellBuf = new CellBuffer()
     val deckBuf = new CellBuffer()
     val ptyReadPtr = stdlib.malloc(MainLoopHelpers.PtyBatchBytes.toCSize).asInstanceOf[Ptr[CUnsignedChar]]
@@ -393,11 +422,19 @@ object Main:
       if NativeApi.terma_get_metrics(metricsPtr) == 0 then
         cellW = math.max(1, metricsPtr._1)
         cellH = math.max(1, metricsPtr._2)
-        winW = math.max(1, metricsPtr._3)
-        winH = math.max(1, metricsPtr._4)
+        if !MainLoopHelpers.shouldSkipResize(metricsPtr._3, metricsPtr._4) then
+          winW = metricsPtr._3
+          winH = metricsPtr._4
 
-      var layout = deckController.computeLayout(winW, winH, cellW, cellH)
-      var cols = math.max(1, winW / cellW)
+      var layout = deckController.computeLayout(
+        winW,
+        winH,
+        cellW,
+        cellH,
+        config.window.paddingX,
+        config.window.paddingY
+      )
+      var cols = MainLoopHelpers.computeCols(winW, cellW, config.window.paddingX)
       var shellRows = math.max(1, layout.shellRows)
 
       if !shellBuf.ensureCapacity(shellRows * cols) ||
@@ -445,12 +482,21 @@ object Main:
       def syncLayoutAndPty(forceResize: Boolean): Unit =
         val wasVisible = layout.visible
         if NativeApi.terma_get_metrics(metricsPtr) == 0 then
+          if MainLoopHelpers.shouldSkipResize(metricsPtr._3, metricsPtr._4) then
+            return
           cellW = math.max(1, metricsPtr._1)
           cellH = math.max(1, metricsPtr._2)
-          winW = math.max(1, metricsPtr._3)
-          winH = math.max(1, metricsPtr._4)
-        val nextLayout = deckController.computeLayout(winW, winH, cellW, cellH)
-        val nextCols = math.max(1, winW / cellW)
+          winW = metricsPtr._3
+          winH = metricsPtr._4
+        val nextLayout = deckController.computeLayout(
+          winW,
+          winH,
+          cellW,
+          cellH,
+          config.window.paddingX,
+          config.window.paddingY
+        )
+        val nextCols = MainLoopHelpers.computeCols(winW, cellW, config.window.paddingX)
         val nextShellRows = math.max(1, nextLayout.shellRows)
         val changed =
           forceResize ||
@@ -503,7 +549,13 @@ object Main:
 
         if layout.visible then
           deckController.renderCells(deckBuf.ptr, layout, cols, latestTelemetry, staticSysInfo, theme)
-          val logoBounds = deckController.logoSlotBounds(layout, cellW, cellH)
+          val logoBounds = deckController.logoSlotBounds(
+            layout,
+            cellW,
+            cellH,
+            config.window.paddingX,
+            config.window.paddingY
+          )
           deckFramePtr._1 = 1.toUByte
           deckFramePtr._2 = layout.deckHeightPx
           deckFramePtr._3 = theme.bgRgba(config.deck.opacity).toUInt
@@ -593,16 +645,20 @@ object Main:
                 logoPath = logoOutcome.logoPath
               )
               val nextCfg = res.config.copy(font = nextFont, deck = nextDeck)
+              val paddingChanged =
+                nextCfg.window.paddingX != config.window.paddingX ||
+                  nextCfg.window.paddingY != config.window.paddingY
               config = nextCfg
               theme = nextCfg.resolvedTheme
               shortcutRouter = nextCfg.keybinds.toShortcutRouter
+              NativeApi.terma_set_padding(nextCfg.window.paddingX, nextCfg.window.paddingY)
               val deckChanged = deckController.applyConfig(nextCfg, logoTexId)
 
               val nowMs = System.currentTimeMillis()
               if layout.visible && nextTelemetryMs - nowMs > nextCfg.deck.refreshMs.toLong then
                 nextTelemetryMs = nowMs + nextCfg.deck.refreshMs.toLong
 
-              if fontReloaded || deckChanged then
+              if fontReloaded || deckChanged || paddingChanged then
                 syncLayoutAndPty(forceResize = false)
               shellDirty = true
               deckDirty = true
@@ -654,7 +710,17 @@ object Main:
         val modes = emulator.modes
         val trackMouse = modes.mouseMode != MouseMode.None && modes.mouseSgr && (mods & KeyMod.Shift) == 0
 
-        MainLoopHelpers.pixelToShellCell(xPx, yPx, deckH, cellW, cellH, cols, shellRows) match
+        MainLoopHelpers.pixelToShellCell(
+          xPx,
+          yPx,
+          deckH,
+          cellW,
+          cellH,
+          cols,
+          shellRows,
+          config.window.paddingX,
+          config.window.paddingY
+        ) match
           case None =>
             ()
           case Some((col, row)) =>
@@ -679,14 +745,34 @@ object Main:
           MainLoopHelpers.sdlMouseButtonToXterm(button).foreach { xtermBtn =>
             if modes.mouseMode != MouseMode.X10 && modes.mouseSgr then
               val (col, row) =
-                MainLoopHelpers.pixelToShellCellClamped(xPx, yPx, deckH, cellW, cellH, cols, shellRows)
+                MainLoopHelpers.pixelToShellCellClamped(
+                  xPx,
+                  yPx,
+                  deckH,
+                  cellW,
+                  cellH,
+                  cols,
+                  shellRows,
+                  config.window.paddingX,
+                  config.window.paddingY
+                )
               writePtyAll(KeyEncoder.encodeMouseSgr(xtermBtn, col + 1, row + 1, pressed = false, mods))
             if mouseTrackingDragButton.contains(xtermBtn) then
               mouseTrackingDragButton = None
           }
         else if selection.isDragging && button == 1 then
           val (col, row) =
-            MainLoopHelpers.pixelToShellCellClamped(xPx, yPx, deckH, cellW, cellH, cols, shellRows)
+            MainLoopHelpers.pixelToShellCellClamped(
+              xPx,
+              yPx,
+              deckH,
+              cellW,
+              cellH,
+              cols,
+              shellRows,
+              config.window.paddingX,
+              config.window.paddingY
+            )
           val pt = MainLoopHelpers.shellCellToLogical(emulator.screen, col, row)
           selection.endDrag(pt)
           selection.currentSpan.foreach { span =>
@@ -694,7 +780,17 @@ object Main:
           }
           shellDirty = true
         else if trackMouse && modes.mouseMode != MouseMode.X10 then
-          MainLoopHelpers.pixelToShellCell(xPx, yPx, deckH, cellW, cellH, cols, shellRows).foreach {
+          MainLoopHelpers.pixelToShellCell(
+            xPx,
+            yPx,
+            deckH,
+            cellW,
+            cellH,
+            cols,
+            shellRows,
+            config.window.paddingX,
+            config.window.paddingY
+          ).foreach {
             case (col, row) =>
               MainLoopHelpers.sdlMouseButtonToXterm(button).foreach { xtermBtn =>
                 writePtyAll(KeyEncoder.encodeMouseSgr(xtermBtn, col + 1, row + 1, pressed = false, mods))
@@ -710,7 +806,17 @@ object Main:
 
         if selection.isDragging then
           val (col, row) =
-            MainLoopHelpers.pixelToShellCellClamped(xPx, yPx, deckH, cellW, cellH, cols, shellRows)
+            MainLoopHelpers.pixelToShellCellClamped(
+              xPx,
+              yPx,
+              deckH,
+              cellW,
+              cellH,
+              cols,
+              shellRows,
+              config.window.paddingX,
+              config.window.paddingY
+            )
           val pt = MainLoopHelpers.shellCellToLogical(emulator.screen, col, row)
           selection.updateDrag(pt)
           shellDirty = true
@@ -721,9 +827,31 @@ object Main:
           if shouldReport then
             val cellOpt =
               if buttonMask != 0 then
-                Some(MainLoopHelpers.pixelToShellCellClamped(xPx, yPx, deckH, cellW, cellH, cols, shellRows))
+                Some(
+                  MainLoopHelpers.pixelToShellCellClamped(
+                    xPx,
+                    yPx,
+                    deckH,
+                    cellW,
+                    cellH,
+                    cols,
+                    shellRows,
+                    config.window.paddingX,
+                    config.window.paddingY
+                  )
+                )
               else
-                MainLoopHelpers.pixelToShellCell(xPx, yPx, deckH, cellW, cellH, cols, shellRows)
+                MainLoopHelpers.pixelToShellCell(
+                  xPx,
+                  yPx,
+                  deckH,
+                  cellW,
+                  cellH,
+                  cols,
+                  shellRows,
+                  config.window.paddingX,
+                  config.window.paddingY
+                )
             cellOpt.foreach { case (col, row) =>
               val xtermBtn = mouseTrackingDragButton.getOrElse(MainLoopHelpers.sdlButtonMaskToXterm(buttonMask))
               writePtyAll(KeyEncoder.encodeMouseSgr(xtermBtn | 32, col + 1, row + 1, pressed = true, mods))
@@ -735,7 +863,17 @@ object Main:
         val trackMouse = modes.mouseMode != MouseMode.None && modes.mouseSgr && (mods & KeyMod.Shift) == 0
         if trackMouse then
           val deckH = if layout.visible then layout.deckHeightPx else 0
-          MainLoopHelpers.pixelToShellCell(lastMouseX, lastMouseY, deckH, cellW, cellH, cols, shellRows).foreach {
+          MainLoopHelpers.pixelToShellCell(
+            lastMouseX,
+            lastMouseY,
+            deckH,
+            cellW,
+            cellH,
+            cols,
+            shellRows,
+            config.window.paddingX,
+            config.window.paddingY
+          ).foreach {
             case (col, row) =>
               val btn = if dy > 0 then 64 else 65
               val repeats = math.min(10, math.abs(dy))
@@ -801,10 +939,12 @@ object Main:
                 writePtyAll(if ev._2 != 0 then FocusInBytes else FocusOutBytes)
             case TermaAbi.EventKey =>
               val sdlKey = ev._2
+              val isRepeat = ev._3 != 0
               val mods = ev._5.toInt
               shortcutRouter.matchKey(sdlKey, mods) match
                 case Some(action) =>
-                  handleShortcut(action)
+                  if MainLoopHelpers.shouldTriggerShortcut(action, isRepeat) then
+                    handleShortcut(action)
                 case None =>
                   val modes = emulator.modes
                   if MainLoopHelpers.shouldEncodeKey(sdlKey, mods, modes.appKeypad) then

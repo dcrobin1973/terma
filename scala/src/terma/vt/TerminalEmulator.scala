@@ -614,7 +614,9 @@ final class TerminalEmulator(
       callbacks.onAltScreenChanged(true)
     else if !enable && screenBuf.isAltScreen then
       if clearOnExit then screenBuf.clearScreen()
-      screenBuf.useAltScreen(false)
+      val remapped = screenBuf.useAltScreen(false, CursorPos(curRow, curCol))
+      curRow = remapped.row
+      curCol = remapped.col
       clampCursor()
       pendingWrap = false
       scrollTop = 0
@@ -637,7 +639,13 @@ final class TerminalEmulator(
         modesDirty = true
       callbacks.onAltScreenChanged(true)
     else if !enable && screenBuf.isAltScreen then
-      screenBuf.useAltScreen(false)
+      val origRow = savedPrimary.row
+      val origCol = savedPrimary.col
+      val remapped = screenBuf.useAltScreen(false, CursorPos(origRow, origCol))
+      savedPrimary.row = remapped.row
+      savedPrimary.col = remapped.col
+      if remapped.row != origRow || remapped.col != origCol then
+        savedPrimary.pendingWrap = false
       restoreCursorFrom(savedPrimary)
       scrollTop = 0
       scrollBottom = math.max(0, screenBuf.rows - 1)

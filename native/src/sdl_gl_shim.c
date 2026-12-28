@@ -426,22 +426,33 @@ static void *terma_pty_watcher_main(void *arg) {
             while (read(w->wake_r, drain, sizeof(drain)) > 0) {}
         }
 
+        int push_failed = 0;
         if (nfds == 2 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
             short rev = fds[1].revents;
             pthread_mutex_lock(&w->mu);
             if (!w->stopping && w->desired_fd == fd && !w->notified && w->desired_fd != w->eof_fd) {
                 w->notified = 1;
-                if (((rev & (POLLHUP | POLLERR | POLLNVAL)) != 0) && ((rev & POLLIN) == 0)) {
-                    w->eof_fd = fd;
-                }
                 SDL_Event ev;
                 SDL_zero(ev);
                 ev.type = ev_type;
-                if (!SDL_PushEvent(&ev)) {
+                if (SDL_PushEvent(&ev)) {
+                    if (((rev & (POLLHUP | POLLERR | POLLNVAL)) != 0) && ((rev & POLLIN) == 0)) {
+                        w->eof_fd = fd;
+                    }
+                } else {
                     w->notified = 0;
+                    push_failed = 1;
                 }
             }
             pthread_mutex_unlock(&w->mu);
+        }
+
+        if (push_failed) {
+            struct pollfd wake_pfd;
+            wake_pfd.fd = w->wake_r;
+            wake_pfd.events = POLLIN;
+            wake_pfd.revents = 0;
+            (void)poll(&wake_pfd, 1, 10);
         }
     }
     return NULL;

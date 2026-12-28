@@ -144,6 +144,7 @@ void terma_render_frame(const TermaCell* shell_cells, int32_t rows, int32_t cols
 uint32_t terma_load_logo_image(const char* path);
 void terma_unload_logo_image(uint32_t tex_id);
 int32_t terma_reload_font(const char* font_family, float font_size, uint8_t ligatures);
+void terma_set_padding(int32_t pad_x, int32_t pad_y);
 
 /* Telemetry & OS integration */
 int32_t terma_poll_telemetry(TermaTelemetry* out_stats);

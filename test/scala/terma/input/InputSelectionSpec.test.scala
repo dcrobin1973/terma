@@ -1,6 +1,7 @@
 package terma.input
 
 import java.nio.charset.StandardCharsets
+import terma.config.Config
 import terma.grid.{GridPoint, ScreenBuffer, SelectionSpan, TermColor}
 import terma.vt.{CharWidth, TerminalModes}
 
@@ -311,3 +312,43 @@ class InputSelectionSpec extends munit.FunSuite:
     val custom = ShortcutRouter.fromConfig(Map(ShortcutAction.ToggleDeck -> "Ctrl+Alt+D"))
     assertEquals(custom.matchKey(SdlKey.D, KeyMod.Lctrl | KeyMod.Lshift), None)
     assertEquals(custom.matchKey(SdlKey.D, KeyMod.Lctrl | KeyMod.Lalt), Some(ShortcutAction.ToggleDeck))
+
+    // Config.Default.keybinds keeps Ctrl+Equal, Ctrl+Shift+Equal (Ctrl++), and Ctrl+Plus aliases.
+    val defaultCfgRouter = Config.Default.keybinds.toShortcutRouter
+    assertEquals(
+      defaultCfgRouter.matchKey(SdlKey.Equals, KeyMod.Lctrl),
+      Some(ShortcutAction.FontIncrease)
+    )
+    assertEquals(
+      defaultCfgRouter.matchKey(SdlKey.Equals, KeyMod.Lctrl | KeyMod.Lshift),
+      Some(ShortcutAction.FontIncrease)
+    )
+    assertEquals(
+      defaultCfgRouter.matchKey(SdlKey.Plus, KeyMod.Lctrl),
+      Some(ShortcutAction.FontIncrease)
+    )
+
+    // Explicitly rebinding FontIncrease drops the default Ctrl+Equal aliases.
+    val reboundZoom = ShortcutRouter.fromConfig(Map(ShortcutAction.FontIncrease -> "Ctrl+Alt+Equal"))
+    assertEquals(reboundZoom.matchKey(SdlKey.Equals, KeyMod.Lctrl | KeyMod.Lshift), None)
+    assertEquals(reboundZoom.matchKey(SdlKey.Plus, KeyMod.Lctrl), None)
+    assertEquals(
+      reboundZoom.matchKey(SdlKey.Equals, KeyMod.Lctrl | KeyMod.Lalt),
+      Some(ShortcutAction.FontIncrease)
+    )
+
+    // Another action explicitly claiming Ctrl+Shift+Equal wins over the FontIncrease alias.
+    val claimedAlias = ShortcutRouter.fromConfig(
+      Map(
+        ShortcutAction.FontIncrease -> "Ctrl+Equal",
+        ShortcutAction.ToggleDeck -> "Ctrl+Shift+Equal"
+      )
+    )
+    assertEquals(
+      claimedAlias.matchKey(SdlKey.Equals, KeyMod.Lctrl),
+      Some(ShortcutAction.FontIncrease)
+    )
+    assertEquals(
+      claimedAlias.matchKey(SdlKey.Equals, KeyMod.Lctrl | KeyMod.Lshift),
+      Some(ShortcutAction.ToggleDeck)
+    )

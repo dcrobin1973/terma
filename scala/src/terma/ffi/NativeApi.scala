@@ -156,6 +156,7 @@ object NativeApi:
       font_size: CFloat,
       ligatures: CUnsignedChar
   ): CInt = extern
+  def terma_set_padding(pad_x: CInt, pad_y: CInt): Unit = extern
 
   def terma_poll_telemetry(out_stats: Ptr[TermaTelemetry]): CInt = extern
   def terma_get_static_sysinfo(out_info: Ptr[TermaStaticSysInfo]): CInt = extern

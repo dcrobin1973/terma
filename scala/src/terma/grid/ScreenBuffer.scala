@@ -80,21 +80,26 @@ final class ScreenBuffer(
     *
     * Resets `viewportOffset` to `0` on both transitions (Review Focus #3).
     * When returning to primary after a window resize performed while on alt screen,
-    * cleanly refits primary + scrollback to the current `(cols, rows)`.
+    * cleanly refits primary + scrollback to the current `(cols, rows)` and returns
+    * the remapped `savedCursor`.
     */
-  def useAltScreen(active: Boolean): Unit =
+  def useAltScreen(active: Boolean, savedCursor: CursorPos = CursorPos(0, 0)): CursorPos =
     if active != altActive then
       altActive = active
       vpOffset = 0
+      var remappedCursor = savedCursor
       if altActive then
         if altCols != numCols || altRows.length != numRows then
           altRows = resizeAltArray(altRows, numCols, numRows)
           altCols = numCols
       else
         if primaryCols != numCols || primaryRows.length != numRows then
-          resizePrimary(numCols, numRows, CursorPos(0, 0), None)
+          remappedCursor = resizePrimary(numCols, numRows, savedCursor, None).cursor
       viewportDirty = true
       markAllDirty()
+      remappedCursor
+    else
+      savedCursor
 
   /** Writes a codepoint at `(row, col)` with wide-character awareness.
     *

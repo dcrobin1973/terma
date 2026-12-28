@@ -268,3 +268,65 @@ class DeckControllerSpec extends munit.FunSuite:
         assertEquals(bg1, expectedRgba)
         i += 1
     }
+
+  test("6. custom ASCII logo expands ~/ and rejects files over 64 KB"):
+    val dir = Files.createTempDirectory("terma-home-logo-test")
+    val tildeLogo = dir.resolve("tilde-logo.txt")
+    val oversizedLogo = dir.resolve("oversized-logo.txt")
+    try
+      val art = "  ++  \n +--+ \n |OK| \n +--+ \n  ++  "
+      Files.write(tildeLogo, art.getBytes(StandardCharsets.UTF_8))
+
+      val loaded = BuiltinArt.loadAsciiLogo("~/tilde-logo.txt", homeDir = dir.toString)
+      assertEquals(loaded.head.trim, "++")
+      assertEquals(loaded(2).trim, "|OK|")
+
+      val cfg = Config.Default.copy(
+        deck = Config.Default.deck.copy(logoMode = LogoMode.Ascii, logoPath = "~/tilde-logo.txt")
+      )
+      val ctrl = new DeckController(cfg, homeDir = dir.toString)
+      val cols = 80
+      val layout = ctrl.computeLayout(cols * 10, 720, 10, 20)
+      withCellBuffer(layout.deckRows, cols) { ptr =>
+        ctrl.renderCells(ptr, layout, cols, sampleStats, defaultSysInfo, Config.Default.resolvedTheme)
+        val row2 = readRowText(ptr, 2, cols).take(layout.logoCols)
+        assert(row2.contains("|OK|"), s"Expected expanded ~/ logo line in '$row2'")
+      }
+
+      val big = new Array[Byte](BuiltinArt.MaxLogoBytes.toInt + 1)
+      java.util.Arrays.fill(big, 'X'.toByte)
+      Files.write(oversizedLogo, big)
+      val rejected = BuiltinArt.loadAsciiLogo(oversizedLogo.toString, homeDir = dir.toString)
+      assertEquals(rejected, BuiltinArt.Logo)
+    finally
+      Files.deleteIfExists(tildeLogo)
+      Files.deleteIfExists(oversizedLogo)
+      Files.deleteIfExists(dir)
+
+  test("7. computeLayout and logoSlotBounds account for non-zero window padding"):
+    val imgCfg = Config.Default.copy(deck = Config.Default.deck.copy(logoMode = LogoMode.Image))
+    val ctrl = new DeckController(imgCfg, initialLogoTexId = 9)
+    val layout = ctrl.computeLayout(winW = 1280, winH = 720, cellW = 10, cellH = 20, padX = 12, padY = 8)
+    assertEquals(layout.visible, true)
+    assertEquals(layout.deckRows, 5)
+    assertEquals(layout.deckHeightPx, 5 * 20 + 2 * 8 + DeckController.DividerPx)
+    assertEquals(layout.shellRows, (720 - layout.deckHeightPx - 2 * 8) / 20)
+    assertEquals(layout.showLogo, true)
+
+    val bounds = ctrl.logoSlotBounds(layout, 10, 20, padX = 12, padY = 8)
+    assertEquals(bounds.x, 12)
+    assertEquals(bounds.y, 8)
+    assertEquals(bounds.w, (layout.logoCols - DeckController.LogoGapCols) * 10)
+    assertEquals(bounds.h, layout.deckRows * 20)
+
+    // With padding leaving zero room for shell rows, deck auto-collapses so shellRows >= 1.
+    val tightH = 5 * 20 + 2 * 8 + DeckController.DividerPx + 2 * 8 + 10
+    val collapsed = ctrl.computeLayout(winW = 1280, winH = tightH, cellW = 10, cellH = 20, padX = 12, padY = 8)
+    assertEquals(collapsed.visible, false)
+    assertEquals(collapsed.deckHeightPx, 0)
+    assert(collapsed.shellRows >= 1)
+
+    // Negative padding clamps cleanly to 0.
+    val clampedBounds = ctrl.logoSlotBounds(layout, 10, 20, padX = -5, padY = -3)
+    assertEquals(clampedBounds.x, 0)
+    assertEquals(clampedBounds.y, 0)

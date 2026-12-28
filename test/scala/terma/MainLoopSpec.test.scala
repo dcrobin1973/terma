@@ -3,7 +3,7 @@ package terma
 import java.nio.charset.StandardCharsets
 import terma.config.LogoMode
 import terma.grid.{GridPoint, ScreenBuffer}
-import terma.input.{KeyMod, SdlKey}
+import terma.input.{KeyMod, SdlKey, ShortcutAction}
 
 class MainLoopSpec extends munit.FunSuite:
 
@@ -135,6 +135,44 @@ class MainLoopSpec extends munit.FunSuite:
     assertEquals(MainLoopHelpers.pixelToShellCellClamped(-20, 15, 101, 10, 20, 80, 24), (0, 0))
     assertEquals(MainLoopHelpers.pixelToShellCellClamped(55, 1000, 101, 10, 20, 80, 24), (5, 23))
 
+  test("pixelToShellCell and computeCols subtract window padding to match renderer.zig"):
+    // Deck 5*20 + 2*8 + 1 = 117; shell row 0 starts at (padX=12, deckH+padY=125).
+    assertEquals(MainLoopHelpers.pixelToShellCell(20, 116, 117, 10, 20, 80, 24, padX = 12, padY = 8), None)
+    assertEquals(MainLoopHelpers.pixelToShellCell(20, 124, 117, 10, 20, 80, 24, padX = 12, padY = 8), None)
+    assertEquals(MainLoopHelpers.pixelToShellCell(12, 125, 117, 10, 20, 80, 24, padX = 12, padY = 8), Some((0, 0)))
+    assertEquals(MainLoopHelpers.pixelToShellCell(32, 165, 117, 10, 20, 80, 24, padX = 12, padY = 8), Some((2, 2)))
+    assertEquals(MainLoopHelpers.pixelToShellCell(5, 125, 117, 10, 20, 80, 24, padX = 12, padY = 8), Some((0, 0)))
+    assertEquals(MainLoopHelpers.pixelToShellCellClamped(4, 100, 117, 10, 20, 80, 24, padX = 12, padY = 8), (0, 0))
+    assertEquals(MainLoopHelpers.pixelToShellCellClamped(32, 165, 117, 10, 20, 80, 24, padX = 12, padY = 8), (2, 2))
+    assertEquals(MainLoopHelpers.computeCols(1280, 10, padX = 12), 125)
+    assertEquals(MainLoopHelpers.computeCols(10, 10, padX = 12), 1)
+
+  test("shouldSkipResize skips transient 0x0 or negative drawable sizes"):
+    assertEquals(MainLoopHelpers.shouldSkipResize(0, 0), true)
+    assertEquals(MainLoopHelpers.shouldSkipResize(0, 720), true)
+    assertEquals(MainLoopHelpers.shouldSkipResize(1280, 0), true)
+    assertEquals(MainLoopHelpers.shouldSkipResize(-1, 720), true)
+    assertEquals(MainLoopHelpers.shouldSkipResize(1280, 720), false)
+    assertEquals(MainLoopHelpers.shouldSkipResize(1, 1), false)
+
+  test("shouldTriggerShortcut ignores auto-repeat only for one-shot shortcuts"):
+    val oneShot = List(ShortcutAction.ToggleDeck, ShortcutAction.ReloadConfig, ShortcutAction.Copy)
+    val repeatable = List(
+      ShortcutAction.FontIncrease,
+      ShortcutAction.FontDecrease,
+      ShortcutAction.ScrollPageUp,
+      ShortcutAction.ScrollPageDown,
+      ShortcutAction.Paste
+    )
+    oneShot.foreach { action =>
+      assertEquals(MainLoopHelpers.shouldTriggerShortcut(action, isRepeat = false), true, s"$action initial")
+      assertEquals(MainLoopHelpers.shouldTriggerShortcut(action, isRepeat = true), false, s"$action repeat")
+    }
+    repeatable.foreach { action =>
+      assertEquals(MainLoopHelpers.shouldTriggerShortcut(action, isRepeat = false), true, s"$action initial")
+      assertEquals(MainLoopHelpers.shouldTriggerShortcut(action, isRepeat = true), true, s"$action repeat")
+    }
+
   test("shellCellToLogical accounts for scrollback history and viewportOffset"):
     val sb = new ScreenBuffer(10, 3, scrollbackLimit = 10)
     sb.scrollUp(0, 2, 2)
@@ -151,9 +189,11 @@ class MainLoopSpec extends munit.FunSuite:
     assertEquals(MainLoopHelpers.shouldEncodeKey(SdlKey.Space, KeyMod.None, appKeypad = false), false)
     assertEquals(MainLoopHelpers.shouldEncodeKey(SdlKey.A, KeyMod.Lgui, appKeypad = false), false)
     assertEquals(MainLoopHelpers.shouldEncodeKey(SdlKey.Lshift, KeyMod.Shift, appKeypad = false), false)
-    // Ctrl/Alt modified keys go to KeyEncoder.
+    // Ctrl/Alt modified keys go to KeyEncoder, unless Super/Gui is also held (compositor chords).
     assertEquals(MainLoopHelpers.shouldEncodeKey(SdlKey.C, KeyMod.Lctrl, appKeypad = false), true)
     assertEquals(MainLoopHelpers.shouldEncodeKey(SdlKey.X, KeyMod.Lalt, appKeypad = false), true)
+    assertEquals(MainLoopHelpers.shouldEncodeKey(SdlKey.C, KeyMod.Lgui | KeyMod.Lctrl, appKeypad = false), false)
+    assertEquals(MainLoopHelpers.shouldEncodeKey(SdlKey.Left, KeyMod.Lgui | KeyMod.Lalt, appKeypad = false), false)
     // Special keys always encode.
     assertEquals(MainLoopHelpers.shouldEncodeKey(SdlKey.Up, KeyMod.None, appKeypad = false), true)
     assertEquals(MainLoopHelpers.shouldEncodeKey(SdlKey.F5, KeyMod.None, appKeypad = false), true)

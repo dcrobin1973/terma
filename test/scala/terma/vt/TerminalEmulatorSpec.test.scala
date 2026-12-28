@@ -285,3 +285,35 @@ class TerminalEmulatorSpec extends munit.FunSuite:
     // Ensure subsequent printable output writes cleanly at the clamped cell.
     feedStr(emu, "Z")
     assertEquals(emu.screen.activeRow(4).codepoints(0), 'Z'.toInt)
+
+  test("10. resizing while on alternate screen remaps savedPrimary cursor on ?1049l and cursor on ?1047l"):
+    val emu = new TerminalEmulator(initialCols = 10, initialRows = 4, scrollbackLimit = 100)
+    // Write 16 chars across wrapped rows: row 0 = "0123456789" (wrapped), row 1 = "ABCDEF", cursor = (1, 6).
+    feedStr(emu, "0123456789ABCDEF")
+    assertEquals(emu.cursorRow, 1)
+    assertEquals(emu.cursorCol, 6)
+    assertEquals(emu.screen.isRowWrapped(0), true)
+
+    // Enter ?1049h, move alt cursor elsewhere, resize horizontally 10 -> 5 cols (6 rows), then exit ?1049l.
+    feedStr(emu, "\u001b[?1049h\u001b[1;1HALT")
+    assertEquals(emu.isAltScreen, true)
+    emu.resize(5, 6)
+    feedStr(emu, "\u001b[?1049l")
+    assertEquals(emu.isAltScreen, false)
+    assertEquals(rowText(emu, 0), "01234")
+    assertEquals(rowText(emu, 1), "56789")
+    assertEquals(rowText(emu, 2), "ABCDE")
+    assertEquals(rowText(emu, 3), "F")
+    assertEquals(emu.cursorRow, 3)
+    assertEquals(emu.cursorCol, 1)
+
+    // Also verify ?1047h/l remaps the active cursor when exiting after horizontal resize.
+    // On alt screen (5 cols wide), curCol=6 clamps to 4 before ?1047l, mapping primary (1, 4) -> (2, 4).
+    val emu1047 = new TerminalEmulator(initialCols = 10, initialRows = 4, scrollbackLimit = 100)
+    feedStr(emu1047, "0123456789ABCDEF")
+    feedStr(emu1047, "\u001b[?1047h")
+    emu1047.resize(5, 6)
+    feedStr(emu1047, "\u001b[?1047l")
+    assertEquals(emu1047.isAltScreen, false)
+    assertEquals(emu1047.cursorRow, 2)
+    assertEquals(emu1047.cursorCol, 4)

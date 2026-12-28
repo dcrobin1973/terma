@@ -131,7 +131,8 @@ object DeckController:
 /** Stateful controller for Terma's Layout B live fastfetch deck and `?1049h/l` auto-hide state machine. */
 final class DeckController(
     initialConfig: Config = Config.Default,
-    initialLogoTexId: Int = 0
+    initialLogoTexId: Int = 0,
+    homeDir: String = sys.env.getOrElse("HOME", "")
 ):
   import DeckController.*
 
@@ -188,11 +189,21 @@ final class DeckController(
     prevVisible != nextVisible || layoutFieldsChanged
 
   /** Computes Layout B geometry, enforcing narrow-window collapse and `shellRows >= 1` safety. */
-  def computeLayout(winW: Int, winH: Int, cellW: Int, cellH: Int): DeckLayout =
+  def computeLayout(
+      winW: Int,
+      winH: Int,
+      cellW: Int,
+      cellH: Int,
+      padX: Int = 0,
+      padY: Int = 0
+  ): DeckLayout =
     val safeCellW = math.max(1, cellW)
     val safeCellH = math.max(1, cellH)
-    val cols = math.max(1, winW / safeCellW)
-    val totalShellRows = math.max(1, winH / safeCellH)
+    val safePadX = math.max(0, padX)
+    val safePadY = math.max(0, padY)
+    val usableW = math.max(0, winW - 2 * safePadX)
+    val cols = math.max(1, usableW / safeCellW)
+    val totalShellRows = math.max(1, math.max(0, winH - 2 * safePadY) / safeCellH)
 
     if !isEffectivelyVisible then
       return DeckLayout(
@@ -206,8 +217,8 @@ final class DeckController(
       )
 
     val deckRows = DefaultDeckRows
-    val deckHeightPx = deckRows * safeCellH + DividerPx
-    val remainingShellRows = (winH - deckHeightPx) / safeCellH
+    val deckHeightPx = deckRows * safeCellH + 2 * safePadY + DividerPx
+    val remainingShellRows = (winH - deckHeightPx - 2 * safePadY) / safeCellH
     if remainingShellRows < 1 then
       return DeckLayout(
         visible = false,
@@ -245,16 +256,18 @@ final class DeckController(
       layout: DeckLayout,
       cellW: Int,
       cellH: Int,
-      originX: Int = 0,
-      originY: Int = 0
+      padX: Int = 0,
+      padY: Int = 0
   ): LogoSlotBounds =
     if !layout.visible || !layout.showLogo || currentConfig.deck.logoMode != LogoMode.Image || currentLogoTexId == 0 then
       LogoSlotBounds(0, 0, 0, 0)
     else
       val safeCellW = math.max(1, cellW)
       val safeCellH = math.max(1, cellH)
+      val safePadX = math.max(0, padX)
+      val safePadY = math.max(0, padY)
       val slotCols = math.max(1, layout.logoCols - LogoGapCols)
-      LogoSlotBounds(originX, originY, slotCols * safeCellW, layout.deckRows * safeCellH)
+      LogoSlotBounds(safePadX, safePadY, slotCols * safeCellW, layout.deckRows * safeCellH)
 
   /** Renders Layout B cells into a contiguous 16-byte `TermaCell` buffer (`rows = layout.deckRows`, `cols = cols`). */
   def renderCells(
@@ -277,7 +290,7 @@ final class DeckController(
 
   private def loadLogoLines(cfg: Config): Vector[String] =
     cfg.deck.logoMode match
-      case LogoMode.Ascii => BuiltinArt.loadAsciiLogo(cfg.deck.logoPath)
+      case LogoMode.Ascii => BuiltinArt.loadAsciiLogo(cfg.deck.logoPath, homeDir)
       case _              => BuiltinArt.Logo
 
   private def activeAsciiLines: Vector[String] =

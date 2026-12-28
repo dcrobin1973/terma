@@ -13,6 +13,8 @@ var telemetry_collector: telemetry.TelemetryCollector = .{};
 var active_window: ?window.Window = null;
 var active_font: ?font.FontEngine = null;
 var active_renderer: ?renderer.Renderer = null;
+var padding_x: i32 = 0;
+var padding_y: i32 = 0;
 
 export fn terma_abi_version() callconv(.c) i32 {
     return abi.TERMA_ABI_VERSION;
@@ -43,6 +45,7 @@ fn initInner(
 
     var rend = try renderer.Renderer.init(allocator);
     errdefer rend.deinit();
+    rend.setPadding(padding_x, padding_y);
 
     win.setPtyFd(pty.masterFd());
 
@@ -201,6 +204,14 @@ export fn terma_reload_font(
     return -1;
 }
 
+export fn terma_set_padding(pad_x: i32, pad_y: i32) callconv(.c) void {
+    padding_x = @max(@as(i32, 0), pad_x);
+    padding_y = @max(@as(i32, 0), pad_y);
+    if (active_renderer) |*r| {
+        r.setPadding(padding_x, padding_y);
+    }
+}
+
 export fn terma_poll_telemetry(out_stats: ?*abi.TermaTelemetry) callconv(.c) i32 {
     const stats = out_stats orelse return -1;
     return telemetry_collector.poll(stats);
@@ -335,6 +346,10 @@ test "uninitialized window/renderer C ABI exports fail safely without crashing" 
     try std.testing.expectEqual(@as(u32, 0), terma_load_logo_image("/nonexistent/logo.png"));
     terma_unload_logo_image(0);
     try std.testing.expectEqual(@as(i32, -1), terma_reload_font("monospace", 12.0, 1));
+    terma_set_padding(-4, 8);
+    try std.testing.expectEqual(@as(i32, 0), padding_x);
+    try std.testing.expectEqual(@as(i32, 8), padding_y);
+    terma_set_padding(0, 0);
     var clip: [16]u8 = undefined;
     try std.testing.expectEqual(@as(i32, -1), terma_clipboard_get(&clip, clip.len));
     try std.testing.expectEqual(@as(i32, -1), terma_clipboard_set("hello"));

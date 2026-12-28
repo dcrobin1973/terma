@@ -191,6 +191,7 @@ pub fn computeCursorRect(
     cols: i32,
     cell_w: i32,
     cell_h: i32,
+    origin_x: f32,
     origin_y: f32,
     is_wide: bool,
 ) ?Rect {
@@ -200,7 +201,7 @@ pub fn computeCursorRect(
 
     const cw: f32 = @floatFromInt(cell_w);
     const ch: f32 = @floatFromInt(cell_h);
-    const x: f32 = @as(f32, @floatFromInt(cursor.col)) * cw;
+    const x: f32 = origin_x + @as(f32, @floatFromInt(cursor.col)) * cw;
     const y: f32 = origin_y + @as(f32, @floatFromInt(cursor.row)) * ch;
     const span_w: f32 = if (is_wide) cw * 2.0 else cw;
 
@@ -239,6 +240,13 @@ pub const Renderer = struct {
     row_flags: std.ArrayList(u32),
     shaped_buf: std.ArrayList(font.ShapedGlyph),
     logos: std.AutoHashMapUnmanaged(u32, LogoMeta),
+    pad_x: i32 = 0,
+    pad_y: i32 = 0,
+
+    pub fn setPadding(self: *Renderer, pad_x: i32, pad_y: i32) void {
+        self.pad_x = @max(@as(i32, 0), pad_x);
+        self.pad_y = @max(@as(i32, 0), pad_y);
+    }
 
     pub fn init(alloc: std.mem.Allocator) error{GlInitFailed}!Renderer {
         var handle: ?*anyopaque = null;
@@ -324,6 +332,7 @@ pub const Renderer = struct {
         cells: [*]const abi.TermaCell,
         rows: i32,
         cols: i32,
+        origin_x: f32,
         origin_y: f32,
         cell_w: i32,
         cell_h: i32,
@@ -348,7 +357,7 @@ pub const Renderer = struct {
             while (col < cols) : (col += 1) {
                 const cell = cells[row_base + @as(usize, @intCast(col))];
                 const colors = resolveCellColors(cell, pane_bg_rgba);
-                const x = @as(f32, @floatFromInt(col)) * cw;
+                const x = origin_x + @as(f32, @floatFromInt(col)) * cw;
 
                 if (!colors.bg_inherited) {
                     self.appendQuad(&self.bg_quads, .{
@@ -389,6 +398,7 @@ pub const Renderer = struct {
         cells: [*]const abi.TermaCell,
         rows: i32,
         cols: i32,
+        origin_x: f32,
         origin_y: f32,
         cell_w: i32,
         cell_h: i32,
@@ -432,7 +442,8 @@ pub const Renderer = struct {
                 const fg = unpackRgba(if (covered_by_block) invert_fg_rgba else colors.fg_rgba);
 
                 // Exact placement formula from native/src/font.zig.
-                const draw_x = @as(f32, @floatFromInt(g.col_start)) * cw +
+                const draw_x = origin_x +
+                    @as(f32, @floatFromInt(g.col_start)) * cw +
                     g.pen_x_offset +
                     @as(f32, @floatFromInt(g.x_offset)) +
                     @as(f32, @floatFromInt(entry.bearing_x));
@@ -459,6 +470,9 @@ pub const Renderer = struct {
     const FrameLayout = struct {
         deck_h: i32,
         has_deck: bool,
+        deck_origin_x: f32,
+        deck_origin_y: f32,
+        shell_origin_x: f32,
         shell_origin_y: f32,
         invert_cursor_row: i32,
         invert_cursor_col: i32,
@@ -485,6 +499,8 @@ pub const Renderer = struct {
 
         const win_wf: f32 = @floatFromInt(win_w);
         const win_hf: f32 = @floatFromInt(win_h);
+        const pad_xf: f32 = @floatFromInt(@max(@as(i32, 0), self.pad_x));
+        const pad_yf: f32 = @floatFromInt(@max(@as(i32, 0), self.pad_y));
 
         var deck_h: i32 = 0;
         var has_deck = false;
@@ -504,7 +520,8 @@ pub const Renderer = struct {
                         df.cells.?,
                         df.rows,
                         df.cols,
-                        0.0,
+                        pad_xf,
+                        pad_yf,
                         cell_w,
                         cell_h,
                         baseline,
@@ -527,16 +544,18 @@ pub const Renderer = struct {
             }
         }
 
-        const shell_origin_y: f32 = @floatFromInt(deck_h);
-        const shell_h_px: f32 = win_hf - shell_origin_y;
+        const shell_pane_y: f32 = @floatFromInt(deck_h);
+        const shell_h_px: f32 = win_hf - shell_pane_y;
         if (shell_h_px > 0.0) {
             self.appendQuad(&self.bg_quads, .{
                 .x = 0.0,
-                .y = shell_origin_y,
+                .y = shell_pane_y,
                 .w = win_wf,
                 .h = shell_h_px,
             }, shell_bg_rgba);
         }
+        const shell_origin_x: f32 = pad_xf;
+        const shell_origin_y: f32 = shell_pane_y + pad_yf;
 
         var invert_cursor_row: i32 = -1;
         var invert_cursor_col: i32 = -1;
@@ -552,7 +571,7 @@ pub const Renderer = struct {
                     const idx: usize = @as(usize, @intCast(cur.row)) * @as(usize, @intCast(cols)) + @as(usize, @intCast(cur.col));
                     is_wide = (cells[idx].flags & abi.TERMA_FLAG_WIDE_LEAD) != 0;
                 }
-                if (computeCursorRect(cur.*, rows, cols, cell_w, cell_h, shell_origin_y, is_wide)) |crect| {
+                if (computeCursorRect(cur.*, rows, cols, cell_w, cell_h, shell_origin_x, shell_origin_y, is_wide)) |crect| {
                     if (cur.style == abi.TERMA_CURSOR_BLOCK) {
                         block_cursor_rect = crect;
                         block_cursor_rgba = cur.rgba;
@@ -573,6 +592,7 @@ pub const Renderer = struct {
                 shell_cells.?,
                 rows,
                 cols,
+                shell_origin_x,
                 shell_origin_y,
                 cell_w,
                 cell_h,
@@ -594,6 +614,9 @@ pub const Renderer = struct {
         return .{
             .deck_h = deck_h,
             .has_deck = has_deck,
+            .deck_origin_x = pad_xf,
+            .deck_origin_y = pad_yf,
+            .shell_origin_x = shell_origin_x,
             .shell_origin_y = shell_origin_y,
             .invert_cursor_row = invert_cursor_row,
             .invert_cursor_col = invert_cursor_col,
@@ -650,7 +673,8 @@ pub const Renderer = struct {
                         df.cells.?,
                         df.rows,
                         df.cols,
-                        0.0,
+                        layout.deck_origin_x,
+                        layout.deck_origin_y,
                         cell_w,
                         cell_h,
                         baseline,
@@ -669,6 +693,7 @@ pub const Renderer = struct {
                     shell_cells.?,
                     rows,
                     cols,
+                    layout.shell_origin_x,
                     layout.shell_origin_y,
                     cell_w,
                     cell_h,
@@ -841,34 +866,34 @@ test "computeCursorRect computes block, bar, underline, wide lead, and bounds ch
         .visible = 1,
     };
 
-    const block = computeCursorRect(base, 24, 80, 10, 20, 100.0, false) orelse return error.ExpectedRect;
-    try std.testing.expectApproxEqAbs(@as(f32, 50.0), block.x, 0.001);
+    const block = computeCursorRect(base, 24, 80, 10, 20, 12.0, 100.0, false) orelse return error.ExpectedRect;
+    try std.testing.expectApproxEqAbs(@as(f32, 62.0), block.x, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 140.0), block.y, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), block.w, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 20.0), block.h, 0.001);
 
-    const wide = computeCursorRect(base, 24, 80, 10, 20, 100.0, true) orelse return error.ExpectedRect;
+    const wide = computeCursorRect(base, 24, 80, 10, 20, 0.0, 100.0, true) orelse return error.ExpectedRect;
     try std.testing.expectApproxEqAbs(@as(f32, 20.0), wide.w, 0.001);
 
     var bar_cur = base;
     bar_cur.style = abi.TERMA_CURSOR_BAR;
-    const bar = computeCursorRect(bar_cur, 24, 80, 10, 20, 0.0, false) orelse return error.ExpectedRect;
+    const bar = computeCursorRect(bar_cur, 24, 80, 10, 20, 0.0, 0.0, false) orelse return error.ExpectedRect;
     try std.testing.expect(bar.w >= 1.0 and bar.w <= 4.0);
     try std.testing.expectApproxEqAbs(@as(f32, 20.0), bar.h, 0.001);
 
     var ul_cur = base;
     ul_cur.style = abi.TERMA_CURSOR_UNDERLINE;
-    const ul = computeCursorRect(ul_cur, 24, 80, 10, 20, 0.0, false) orelse return error.ExpectedRect;
+    const ul = computeCursorRect(ul_cur, 24, 80, 10, 20, 0.0, 0.0, false) orelse return error.ExpectedRect;
     try std.testing.expect(ul.h >= 1.0 and ul.h <= 4.0);
     try std.testing.expectApproxEqAbs(@as(f32, 60.0), ul.y + ul.h, 0.001);
 
     var hidden = base;
     hidden.visible = 0;
-    try std.testing.expect(computeCursorRect(hidden, 24, 80, 10, 20, 0.0, false) == null);
+    try std.testing.expect(computeCursorRect(hidden, 24, 80, 10, 20, 0.0, 0.0, false) == null);
 
     var oob = base;
     oob.row = 24;
-    try std.testing.expect(computeCursorRect(oob, 24, 80, 10, 20, 0.0, false) == null);
+    try std.testing.expect(computeCursorRect(oob, 24, 80, 10, 20, 0.0, 0.0, false) == null);
 }
 
 test "buildFrameQuads emits TERMA_CURSOR_BLOCK after cell background quads" {
@@ -911,4 +936,71 @@ test "buildFrameQuads emits TERMA_CURSOR_BLOCK after cell background quads" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), cursor_quad.g, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 170.0 / 255.0), cursor_quad.b, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), cursor_quad.a, 0.001);
+}
+
+test "buildFrameQuads applies padding to deck, shell, and cursor while keeping backdrops full-width" {
+    var r: Renderer = .{
+        .allocator = std.testing.allocator,
+        .gl_handle = null,
+        .bg_quads = .empty,
+        .fg_quads = .empty,
+        .glyphs = .empty,
+        .row_cps = .empty,
+        .row_flags = .empty,
+        .shaped_buf = .empty,
+        .logos = .empty,
+    };
+    defer r.deinit();
+    r.setPadding(12, 8);
+
+    const deck_cells = [_]abi.TermaCell{
+        .{ .codepoint = 'D', .fg_rgba = 0xFFFFFFFF, .bg_rgba = 0x223344FF, .flags = 0 },
+    };
+    const shell_cells = [_]abi.TermaCell{
+        .{ .codepoint = 'S', .fg_rgba = 0xFFFFFFFF, .bg_rgba = 0x556677FF, .flags = 0 },
+    };
+    const deck_h: i32 = 20 + 2 * 8 + 1;
+    const deck_frame: abi.TermaDeckFrame = .{
+        .visible = 1,
+        .height_px = deck_h,
+        .bg_rgba = 0x101010E0,
+        .border_rgba = 0x333333FF,
+        .cells = &deck_cells,
+        .rows = 1,
+        .cols = 1,
+        .logo_tex_id = 0,
+        .logo_x = 0,
+        .logo_y = 0,
+        .logo_w = 0,
+        .logo_h = 0,
+    };
+    const cursor: abi.TermaCursor = .{
+        .row = 0,
+        .col = 0,
+        .rgba = 0xFF00AAFF,
+        .style = abi.TERMA_CURSOR_BLOCK,
+        .visible = 1,
+    };
+
+    const layout = r.buildFrameQuads(10, 20, 16, 200, 120, &shell_cells, 1, 1, 0x000000CC, &cursor, &deck_frame);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), layout.deck_origin_x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), layout.deck_origin_y, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), layout.shell_origin_x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(deck_h + 8)), layout.shell_origin_y, 0.001);
+
+    // Order: [0] deck backdrop, [1] deck cell, [2] deck divider, [3] shell backdrop, [4] shell cell, [5] block cursor.
+    try std.testing.expectEqual(@as(usize, 6), r.bg_quads.items.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), r.bg_quads.items[0].x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 200.0), r.bg_quads.items[0].w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), r.bg_quads.items[1].x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), r.bg_quads.items[1].y, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), r.bg_quads.items[2].x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(deck_h - 1)), r.bg_quads.items[2].y, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 200.0), r.bg_quads.items[2].w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), r.bg_quads.items[3].x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(deck_h)), r.bg_quads.items[3].y, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), r.bg_quads.items[4].x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(deck_h + 8)), r.bg_quads.items[4].y, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), r.bg_quads.items[5].x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(deck_h + 8)), r.bg_quads.items[5].y, 0.001);
 }
